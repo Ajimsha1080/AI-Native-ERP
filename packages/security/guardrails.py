@@ -359,20 +359,23 @@ class AIGuardrailEngine:
             response_copy["evidence"] = "⚠️ Warning: Data source citation missing. Agent response constrained to verified ERP database records."
             response_copy["numeric_facts_verified"] = False
         else:
-            # Check numerical fact consistency if content contains currency figures
-            content_numbers = set(re.findall(r"\$?\b\d+(?:,\d{3})*(?:\.\d{2})?\b", str(content)))
-            evidence_str = str(evidence)
-            unmatched_numbers = [num for num in content_numbers if len(num) > 2 and num not in evidence_str]
+            # Check numerical fact consistency: EVERY number in content must appear in evidence.
+            from packages.rag.grounding import numbers_in
 
-            if unmatched_numbers and len(content_numbers) > 3:
-                # Potential ungrounded numerical hallucination
+            content_numbers = numbers_in(str(content))
+            evidence_numbers = set(numbers_in(str(evidence)).keys())
+            unmatched_numbers = [raw for value, raw in content_numbers.items() if value not in evidence_numbers]
+
+            if unmatched_numbers:
                 response_copy["hallucination_flag"] = True
                 response_copy["grounding_score"] = "Partial (Numeric Discrepancy Detected)"
                 response_copy["numeric_facts_verified"] = False
+                response_copy["unmatched_numbers"] = unmatched_numbers
             else:
                 response_copy["hallucination_flag"] = False
                 response_copy["grounding_score"] = "100% Grounded (Verified ERP Sources)"
                 response_copy["numeric_facts_verified"] = True
+                response_copy["unmatched_numbers"] = []
 
         response_copy["guardrails_verified"] = True
         response_copy["pii_masked"] = True
