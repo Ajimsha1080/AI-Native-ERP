@@ -3,6 +3,7 @@ Sales REST API routes.
 """
 
 import logging
+from datetime import date
 from typing import Annotated, List, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response, status, Query

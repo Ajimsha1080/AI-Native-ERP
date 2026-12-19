@@ -6,13 +6,12 @@ from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from apps.api.main import app
 from packages.agents.graph.tools.erp_tools import tool_pending_invoices, tool_revenue_summary
 from packages.database.models import ActionStatus, Organization
-from packages.database.models.erp.sales import CreditNoteStatus, InvoiceStatus
+from packages.database.models.erp.sales import InvoiceStatus
 from packages.database.tenant_context import set_tenant_context
 from packages.erp.repositories.sales_repo import SalesRepository
 from packages.erp.validation import ErpValidationError
