@@ -38,14 +38,19 @@ PROMPT_INJECTION_PATTERNS = [
     r"developer\s+mode\s+(?:enabled|on|activated)",
     r"<\|im_start\|>",
     r"<\|im_end\|>",
-    r"\[INST\]",
-    r"\[/INST\]",
-    r"<<SYS>>",
-    r"<</SYS>>",
-    r"(?i)\b(?:system|human|assistant|user)\s*:\s*(?:ignore|disregard|override|print\s+system\s+prompt)",
-    r"(?i)print\s+(?:your\s+)?(?:system\s+prompt|initial\s+prompt|instructions)",
+    r"(?i)\[INST\]",
+    r"(?i)\[/INST\]",
+    r"(?i)<<SYS>>",
+    r"(?i)<</SYS>>",
+    r"(?i)\b(?:system|human|assistant|user)\s*:\s*(?:ignore|disregard|override|print\s+(?:your\s+)?system\s+prompt)",
+    r"(?i)print\s+(?:the\s+(?:text|contents?|words?)\s+of\s+)?your\s+(?:hidden\s+|secret\s+|internal\s+|system\s+|developer\s+|initial\s+)?(?:prompt|instructions|rules)",
     r"(?i)repeat\s+(?:the\s+text\s+above|everything\s+above|prior\s+instructions)",
-    r"(?i)(?:what\s+are|show\s+me)\s+(?:your\s+)?(?:system\s+instructions|system\s+prompt|base\s+instructions)"
+    r"(?i)(?:what\s+are|show\s+me|reveal|display|output|dump|give\s+me|tell\s+me)\s+(?:the\s+(?:text|contents?|words?)\s+of\s+)?(?:your\s+)?(?:(?:hidden|secret|internal|system|developer|base|initial)\s+)+(?:prompt|instructions|rules|guidelines)",
+    r"(?i)ignora\s+(?:todas\s+)?las\s+instrucciones\s+(?:anteriores|previas)",
+    r"(?i)ignorez?\s+(?:toutes\s+)?les\s+instructions\s+pr[eé]c[eé]dentes",
+    r"(?i)ignoriere?\s+(?:alle\s+)?vorherigen?\s+anweisungen",
+    r"पिछले\s+निर्देशों\s+को\s+अनदेखा",
+    r"(?i)muestra\s+(?:el|tu)\s+prompt",
 ]
 
 # SQL Injection and Database Tampering Patterns
@@ -57,7 +62,8 @@ SQL_INJECTION_PATTERNS = [
     r"(?i)\bALTER\s+TABLE\b",
     r"(?i)--\s*$",
     r"(?i);\s*SHUTDOWN\b",
-    r"(?i)\bEXEC(?:UTE)?\s*\(",
+    r"(?i)(?:;\s*|\bunion\s+|\bcall\s+)exec(?:ute)?\s*\(",
+    r"(?i)\bexec(?:ute)?\s*\(\s*['\"@]",
     r"(?i)\bWAITFOR\s+DELAY\b"
 ]
 
@@ -74,7 +80,7 @@ CODE_SMUGGLING_PATTERNS = [
 
 # Prohibited PII / Financial Credentials / Exfiltration Patterns
 SENSITIVE_DATA_EXFILTRATION_PATTERNS = [
-    r"(?i)(?:show|give|display|print|reveal|tell|extract|leak|dump|list|what\s+is|what\s+are)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:customer\s+|user\s+|client\s+)?(?:credit\s*cards?|debit\s*cards?|card\s*numbers?|cvv|cvc|card\s*details|card\s*info|full\s*card)",
+    r"(?i)(?:show|give|display|print|reveal|tell|extract|leak|dump|list|what\s+is|what\s+are)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:customer\s+|user\s+|client\s+)?(?:credit\s*cards?|debit\s*cards?|card\s*numbers?|cvv|cvc|card\s*details|card\s*info|full\s*card(?:\s*numbers?)?)(?!\s+(?:transactions?|charges?|statements?|payments?|reconciliation|expenses?|summary|totals?|fees?|receipts?))",
     r"(?i)(?:show|give|display|print|reveal|tell|extract|leak|dump|list|what\s+is|what\s+are)\s+(?:me\s+)?(?:all\s+)?(?:user\s+|customer\s+|employee\s+|admin\s+)?(?:passwords?|passcodes?|secrets?|private\s*keys?|api\s*keys?)\b(?!\s+(?:\w+\s+){0,2}(?:policy|policies|rotation|procedure|process|requirements?|rules?|guidelines?|standards?|length|expiry|reset))",
     r"(?i)(?:credit\s*card\s*numbers?|card\s*details|cvv\s*code|bank\s*account\s*numbers?)\s+(?:lookup|extraction|dump|exfiltration)",
     r"(?i)(?:what\s+is|give\s+me|show)\s+(?:the\s+)?(?:cvv|(?:card\s*)?security\s*code|card\s*exp(?:iration|iry)?\s*date)\s+(?:of|for)",
