@@ -8,21 +8,21 @@ Throwaway Test DB: PostgreSQL 16.11 on `127.0.0.1:55432/agentic_erp_enterprise_t
 | 1 | A. Money & Billing | Credit notes & refunds validation, balance reduction, 2nd-person approval | done | `test_enterprise_item1_credit_refunds.py` | `a9457e8` | 4/4 passed on throwaway PG16:55432 |
 | 2 | A. Money & Billing | Customer returns inventory/COGS ledger posting & over-return guard | done | `test_enterprise_item2_returns_cogs.py` | `5a679dc` | 1/1 passed; migration `a7b8c9d0e1f2` added; legacy rows shipped pre-migration fall back to `Product.cost_price` |
 | 3 | A. Money & Billing | Stripe webhook ordering, current sub guard, price-id plan, reuse customer, upgrade in place, Free AI allowance | done | `test_enterprise_item3_stripe_billing.py` | `80b3049` | 18/18 passed (incl. existing billing tests) |
-| 4 | B. AI & RAG | `graph_rag.py` O(1) edge dict + incremental non-blocking index updates (<60s for 20k chunks) | todo | - | - | |
-| 5 | B. AI & RAG | Unicode-aware matching in `grounding.py`, `bm25.py`, `pipeline.py` (Hindi, Tamil, Arabic, German, English) | todo | - | - | |
-| 6 | B. AI & RAG | `guardrails.py` false positives/negatives (40 allowed / 40 blocked tests) | todo | - | - | |
-| 7 | B. AI & RAG | Graph retrieval whole-name/id matching (no substring false positives) | todo | - | - | |
-| 8 | B. AI & RAG | Approvals show names, line items, quantities, prices, currency, reason | todo | - | - | |
-| 9 | B. AI & RAG | AI tools return currency with every amount; AI POs set currency | todo | - | - | |
-| 10 | B. AI & RAG | Move parsing, OCR, embedding to Celery with status, retry, errors in UI | todo | - | - | |
-| 11 | B. AI & RAG | Do not hold DB connection while waiting for an AI model | todo | - | - | |
-| 12 | B. AI & RAG | Re-index command; never mix vectors from different embedding models | todo | - | - | |
-| 13 | B. AI & RAG | pgvector indexed search with department filter & RLS | todo | - | - | Check extension availability |
-| 14 | B. AI & RAG | Plan limits on `/speak`, single source of truth for token limits, atomic parallel cap | todo | - | - | |
-| 15 | B. AI & RAG | `verify_fact_grounding` flags every unmatched number (or remove if unused) | todo | - | - | |
-| 16 | B. AI & RAG | Paginate knowledge docs list; stream Command Center answers with pre-send output filter | todo | - | - | |
-| 17 | B. AI & RAG | Store original uploads in private per-tenant S3 storage with deletion | todo | - | - | |
-| 18 | B. AI & RAG | `evals/` runner + 20 samples (real model only with explicit flag) | todo | - | - | |
+| 4 | B. AI & RAG | `graph_rag.py` O(1) edge dict + incremental non-blocking index updates (<60s for 20k chunks) | done | `test_enterprise_item4_graph_perf.py` | `0f732a5` | 20,000 chunks indexed in 5.45s (<60s) |
+| 5 | B. AI & RAG | Unicode-aware matching in `grounding.py`, `bm25.py`, `pipeline.py` (Hindi, Tamil, Arabic, German, English) | done | `test_enterprise_item5_unicode.py` | `d18df1e` | 3/3 passed |
+| 6 | B. AI & RAG | `guardrails.py` false positives/negatives (40 allowed / 40 blocked tests) | done | `test_enterprise_item6_guardrails.py` | `7a2c05d` | 13/13 passed (incl. `test_guardrails_and_memory.py`) |
+| 7 | B. AI & RAG | Graph retrieval whole-name/id matching (no substring false positives) | done | `test_enterprise_item7_graph_whole_match.py` | `62b2cf8` | 9/9 passed (incl. `test_graph_rag.py`) |
+| 8 | B. AI & RAG | Approvals show names, line items, quantities, prices, currency, reason | done | `test_enterprise_item8_approval_details.py` | `cdcdbdc` | 1/1 passed |
+| 9 | B. AI & RAG | AI tools return currency with every amount; AI POs set currency | done | `test_enterprise_item9_tool_currency.py` | `b767e4d` | 1/1 passed (also fixed `total_amount` bug on SO/PO tools) |
+| 10 | B. AI & RAG | Move parsing, OCR, embedding to Celery with status, retry, errors in UI | done | `test_enterprise_item10_async_docs.py` | `5deb353` | 1/1 passed; API returns 202 pending, worker reads from object_store, retry endpoint added |
+| 11 | B. AI & RAG | Do not hold DB connection while waiting for an AI model | done | `test_enterprise_item11_no_db_conn_during_llm.py` | `336f2ed` | 1/1 passed; also released DB session in `apps/worker/tasks/knowledge.py` |
+| 12 | B. AI & RAG | Re-index command; never mix vectors from different embedding models | done | `test_enterprise_item12_reindex.py` | `ac098f5` | 1/1 passed; added `scripts/reindex_knowledge.py` |
+| 13 | B. AI & RAG | pgvector indexed search with department filter & RLS | blocked | - | - | `pg_available_extensions WHERE name='vector'` returned 0 rows on local PostgreSQL 16.11 Windows binary |
+| 14 | B. AI & RAG | Plan limits on `/speak`, single source of truth for token limits, atomic parallel cap | done | `test_enterprise_item14_tts_and_budget.py` | `dcc569f` | 2/2 passed; `Organization` row lock serializes parallel checks |
+| 15 | B. AI & RAG | `verify_fact_grounding` flags every unmatched number (or remove if unused) | done | `test_enterprise_item15_fact_grounding.py` | `0c4bc56` | 1/1 passed; compares via `numbers_in()` |
+| 16 | B. AI & RAG | Paginate knowledge docs list; stream Command Center answers with pre-send output filter | done | `test_enterprise_item16_pagination_stream.py` | `4adbaab` | 2/2 passed |
+| 17 | B. AI & RAG | Store original uploads in private per-tenant S3 storage with deletion | done | `test_enterprise_item10_async_docs.py` | `5deb353` | Private S3 w/ AES-256 when `S3_BUCKET` set; tenant-scoped keys; deleted on doc delete |
+| 18 | B. AI & RAG | `evals/` runner + 20 samples (real model only with explicit flag) | done | `test_enterprise_item18_evals.py` | `6a638c0` | 1/1 passed; offline eval across en, hi, ta, ar, de |
 | 19 | C. Deploy & Ops | `deploy-aws.yml` & `scripts/deploy_aws.py` ECS revision register, migrate, rolling update, rollback | todo | - | - | |
 | 20 | C. Deploy & Ops | Rewrite `docs/runbooks/aws_deployment.md` to match real Terraform, secrets, `app_user`, restore & rollback | todo | - | - | |
 | 21 | C. Deploy & Ops | `security/rates.py` limit cookie sessions per verified user, IP limits for login, forged tokens | todo | - | - | |

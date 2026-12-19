@@ -18,11 +18,9 @@ from packages.database.models import (
     Document, KnowledgeDocument, KnowledgeChunk, KnowledgeBase,
     AuditEvent, AuditEventType, DocumentCategory, DocumentStatus
 )
-from packages.database.models.base import utc_now
 from packages.rag.access import EVERYTHING, GLOBAL, normalize_department
-from packages.rag.document_parser import IMAGE_EXTENSIONS, UnsupportedDocumentError, document_parser
+from packages.rag.document_parser import IMAGE_EXTENSIONS
 from packages.config.settings import settings
-from packages.rag.embedding_service import embedding_service
 from packages.billing.plan_limits import PlanLimitEnforcer
 from packages.billing.usage import LLMUsage, record_agent_run, track_llm_usage
 from packages.database.models.knowledge import KnowledgeBaseType

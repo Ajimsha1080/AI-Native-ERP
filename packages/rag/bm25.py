@@ -4,7 +4,6 @@ Provides token-level keyword retrieval for Hybrid Search and RRF fusion.
 """
 
 import math
-import re
 from typing import Any, Collection, Dict, List, Optional, Tuple
 from collections import Counter
 

@@ -6,7 +6,7 @@ import uuid
 from typing import Any, Dict, Optional
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete
 
 from apps.worker.runtime import async_task, tenant_session
 from packages.billing.usage import record_agent_run, track_llm_usage
