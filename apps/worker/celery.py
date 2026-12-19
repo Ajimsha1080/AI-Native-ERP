@@ -10,6 +10,12 @@ import os
 from celery import Celery
 from celery.schedules import crontab
 
+from packages.observability.logging import configure_structlog
+from packages.observability.otel import configure_otel
+
+configure_structlog()
+configure_otel(service_name="agentic-erp-worker")
+
 broker_url = (
     os.getenv("CELERY_BROKER_URL")
     or os.getenv("REDIS_URL")

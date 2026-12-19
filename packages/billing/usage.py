@@ -14,12 +14,14 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 from uuid import UUID
 
+import structlog
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.database.models.erp.agent_runs import AgentRun
 
 logger = logging.getLogger("billing.usage")
+struct_logger = structlog.get_logger("billing.usage")
 
 
 class LLMUsage:
@@ -133,5 +135,16 @@ async def record_agent_run(
                 )
             )
             await session.commit()
+        if usage.cost_usd and usage.cost_usd > 0:
+            # Matches CloudWatch metric filter pattern: { $.cost_usd > 0 }
+            struct_logger.info(
+                "ai.usage.recorded",
+                organization_id=str(organization_id),
+                graph_name=graph_name,
+                token_input=usage.input_tokens,
+                token_output=usage.output_tokens,
+                cost_usd=float(usage.cost_usd),
+                latency_ms=latency_ms,
+            )
     except Exception:
         logger.exception("Could not record AI usage for organization %s", organization_id)

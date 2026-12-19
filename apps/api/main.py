@@ -20,13 +20,12 @@ from packages.config import get_settings
 from packages.database import assert_rls_policies_active
 from packages.database.core import is_sqlite
 from packages.erp.validation import ErpValidationError
+from packages.observability.logging import configure_structlog
+from packages.observability.otel import configure_otel
 from packages.security import SecurityMiddleware
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+# Configure structured logging
+configure_structlog()
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
@@ -39,6 +38,7 @@ async def lifespan(app: FastAPI):
     """
     # Startup
     logger.info(f"Starting {settings.app_name} v{settings.app_version} in {settings.environment} mode")
+    configure_otel(service_name=f"{settings.app_name}-api", app=app)
 
     # 1. Verify Row-Level Security (RLS) policies are active on all tenant tables (PostgreSQL only)
     if not is_sqlite:
