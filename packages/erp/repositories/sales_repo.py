@@ -875,6 +875,9 @@ class SalesRepository:
     ) -> CustomerReturn:
         if not lines:
             raise ErpValidationError("A customer return needs at least one line.")
+        await self._session.execute(
+            select(SalesOrder.id).where(SalesOrder.id == sales_order_id).with_for_update()
+        )
         order = await self.get_sales_order(sales_order_id, reread=True)
         if not order or order.organization_id != organization_id:
             raise ValueError(f"Sales order {sales_order_id} not found")
@@ -894,6 +897,7 @@ class SalesRepository:
         await self._session.flush()
 
         inventory = InventoryRepository(self._session)
+        cost_by_currency: Dict[str, Decimal] = {}
         for item in lines:
             line_id = item["sales_order_line_id"]
             if line_id not in so_lines:
@@ -903,6 +907,19 @@ class SalesRepository:
             if qty > so_line.quantity_shipped:
                 raise ErpValidationError(f"Return quantity {qty} exceeds shipped quantity {so_line.quantity_shipped}.")
             so_line.quantity_shipped -= qty
+            if so_line.unit_cost_shipped is not None:
+                unit_cost = Decimal(str(so_line.unit_cost_shipped))
+                cost_curr = (so_line.cost_currency or "USD").upper()
+            else:
+                prod_row = (
+                    await self._session.execute(
+                        select(Product.cost_price, Product.currency).where(Product.id == so_line.product_id)
+                    )
+                ).one()
+                unit_cost = Decimal(str(prod_row[0] or 0))
+                cost_curr = (prod_row[1] or "USD").upper()
+            cost_by_currency[cost_curr] = cost_by_currency.get(cost_curr, Decimal("0")) + qty * unit_cost
+
             self._session.add(
                 CustomerReturnLine(
                     organization_id=organization_id,
@@ -922,6 +939,22 @@ class SalesRepository:
                 notes=reason or f"Customer return for {order.order_number}",
                 created_by_id=created_by_id,
             )
+
+        for curr, cost in cost_by_currency.items():
+            if cost > 0:
+                await ledger.post(
+                    self._session,
+                    organization_id,
+                    entry_date=return_date,
+                    description=f"Customer return {return_number} for order {order.order_number}",
+                    reference=f"return:{ret.id}:{curr}",
+                    currency=curr,
+                    lines=[
+                        (ledger.INVENTORY, cost, Decimal("0")),
+                        (ledger.COST_OF_SALES, Decimal("0"), cost),
+                    ],
+                    created_by_id=created_by_id,
+                )
         await self._session.flush()
         result = await self._session.execute(
             select(CustomerReturn).options(selectinload(CustomerReturn.lines)).where(CustomerReturn.id == ret.id)

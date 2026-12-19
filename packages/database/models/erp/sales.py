@@ -137,6 +137,8 @@ class SalesOrderLine(Base):
 
     quantity = Column(Numeric(15, 4), nullable=False)
     quantity_shipped = Column(Numeric(15, 4), nullable=False, default=0, server_default="0")
+    unit_cost_shipped = Column(Numeric(15, 4), nullable=True)
+    cost_currency = Column(String(3), nullable=True)
     unit_price = Column(Numeric(15, 4), nullable=False)
     # line_total is stored (not computed) to preserve historical pricing
     # The service enforces line_total == quantity * unit_price before saving

@@ -136,6 +136,9 @@ class SalesService:
         lines: Optional[List[Dict[str, Any]]] = None,
     ) -> SalesOrder:
         """Ship all remaining goods or a partial set of line quantities from one warehouse and post COGS."""
+        await self.session.execute(
+            select(SalesOrder.id).where(SalesOrder.id == order_id).with_for_update()
+        )
         order = await self.repo.get_sales_order(order_id, reread=True)
         if not order or order.organization_id != organization_id:
             raise ValueError(f"Sales order {order_id} not found")
@@ -179,13 +182,23 @@ class SalesService:
                 notes=f"Shipped for order {order.order_number}",
                 created_by_id=shipped_by_id,
             )
-            so_line.quantity_shipped = (so_line.quantity_shipped or Decimal("0")) + qty
+            prev_shipped = so_line.quantity_shipped or Decimal("0")
+            so_line.quantity_shipped = prev_shipped + qty
             prod_row = (
                 await self.session.execute(
                     select(Product.cost_price, Product.currency).where(Product.id == so_line.product_id)
                 )
             ).one()
-            unit_cost, prod_curr = prod_row[0] or Decimal("0"), (prod_row[1] or "USD").upper()
+            unit_cost, prod_curr = Decimal(str(prod_row[0] or 0)), (prod_row[1] or "USD").upper()
+            if so_line.unit_cost_shipped is None or prev_shipped == 0:
+                so_line.unit_cost_shipped = unit_cost
+            else:
+                # Weighted average shipped cost across partial shipments
+                so_line.unit_cost_shipped = (
+                    (Decimal(str(so_line.unit_cost_shipped)) * prev_shipped + unit_cost * qty)
+                    / (prev_shipped + qty)
+                )
+            so_line.cost_currency = prod_curr
             cost_by_currency[prod_curr] = cost_by_currency.get(prod_curr, Decimal("0")) + qty * unit_cost
 
         all_shipped = all((l.quantity_shipped or Decimal("0")) >= l.quantity for l in order.lines)
