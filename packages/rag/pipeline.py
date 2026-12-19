@@ -155,7 +155,8 @@ class AdvancedRAGEngine:
         """
         q_raw = question.strip()
         q_lower = q_raw.lower()
-        tokens = set(re.findall(r"\b\w+\b", q_lower))
+        from packages.rag.grounding import unicode_words
+        tokens = set(unicode_words(q_lower, extra_chars="_-"))
 
         # Check for ambiguous or incomplete inquiries
         is_ambiguous = False
@@ -463,10 +464,11 @@ class AdvancedRAGEngine:
         if not candidates:
             return []
 
-        query_tokens = set(re.findall(r"\b\w+\b", query.lower()))
+        from packages.rag.grounding import unicode_words
+        query_tokens = set(unicode_words(query, extra_chars="_-"))
 
         for chunk in candidates:
-            chunk_tokens = set(re.findall(r"\b\w+\b", chunk.content.lower()))
+            chunk_tokens = set(unicode_words(chunk.content, extra_chars="_-"))
             overlap_ratio = len(query_tokens & chunk_tokens) / max(len(query_tokens), 1)
 
             # Exact phrase or identifier matching boost

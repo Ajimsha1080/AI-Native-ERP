@@ -9,6 +9,7 @@ confirms that those passages state it.
 import json
 import logging
 import re
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -27,7 +28,13 @@ _STOPWORDS = set(
     "any all each every some per about also according such so up out only please tell me my us give show document "
     "source sources states stated says".split()
 )
-_NEGATIONS = {"not", "no", "never", "without", "cannot", "nor", "none", "except", "unless", "prohibited", "forbidden"}
+_NEGATIONS = {
+    "not", "no", "never", "without", "cannot", "nor", "none", "except", "unless", "prohibited", "forbidden",
+    "nicht", "kein", "keine", "niemals", "ohne", "verboten",
+    "नहीं", "नही", "ना", "मत", "वर्जित",
+    "இல்லை", "இல்லாத", "கூடாது",
+    "لا", "ليس", "غير", "لن", "ممنوع",
+}
 _NUMBER_WORDS = {
     word: value
     for value, words in {
@@ -40,11 +47,50 @@ _NUMBER_WORDS = {
 }
 _NUMBER = re.compile(r"(?<![\w.,])[$€£₹]?\d+(?:,\d{2,3})*(?:\.\d+)?(?:(?:k|m|bn)\b|\s?(?:thousand|million|billion)\b)?", re.IGNORECASE)
 _SCALE = {"k": 10**3, "thousand": 10**3, "m": 10**6, "million": 10**6, "bn": 10**9, "billion": 10**9}
+_SENTENCE_END = r"[.!?।॥؟。！？]"
 _SUFFIXES = (
     "ements", "ations", "ement", "ation", "ments", "ment", "ings", "ing", "ies", "ions", "ion", "ed", "es", "ly",
     "s", "e", "y",
 )
 _MARKER = re.compile(r"\[\^?(\d+)\]")
+
+
+def normalize_digits(text: str) -> str:
+    """Convert Unicode decimal digits (Devanagari, Arabic-Indic, Tamil, etc.) to ASCII 0-9."""
+    if not text:
+        return ""
+    out: List[str] = []
+    for ch in text:
+        if ch.isascii() or not ch.isdigit():
+            out.append(ch)
+        else:
+            try:
+                out.append(str(unicodedata.digit(ch)))
+            except (ValueError, TypeError):
+                out.append(ch)
+    return "".join(out)
+
+
+def unicode_words(text: str, extra_chars: str = "-") -> List[str]:
+    """Extract lowercase NFC words while preserving combining marks (Mn/Mc) for Indic/Arabic scripts."""
+    norm = normalize_digits(unicodedata.normalize("NFC", (text or "").lower()))
+    tokens: List[str] = []
+    buf: List[str] = []
+    for ch in norm:
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "M", "N") or ch in extra_chars:
+            buf.append(ch)
+        else:
+            if buf:
+                tok = "".join(buf).strip("-_$")
+                if tok:
+                    tokens.append(tok)
+                buf = []
+    if buf:
+        tok = "".join(buf).strip("-_$")
+        if tok:
+            tokens.append(tok)
+    return tokens
 
 
 class Passage(BaseModel):
@@ -62,6 +108,8 @@ class Claim(BaseModel):
 
 
 def _stem(word: str) -> str:
+    if not word.isascii():
+        return word
     for suffix in _SUFFIXES:
         if word.endswith(suffix) and len(word) - len(suffix) >= 4:
             return word[: -len(suffix)]
@@ -69,7 +117,7 @@ def _stem(word: str) -> str:
 
 
 def _number_value(text: str) -> Optional[Decimal]:
-    match = re.fullmatch(r"[$€£₹]?([\d,]+(?:\.\d+)?)\s?([a-z]*)", text.strip().lower())
+    match = re.fullmatch(r"[$€£₹]?([\d,]+(?:\.\d+)?)\s?([a-z]*)", normalize_digits(text).strip().lower())
     if not match:
         return None
     try:
@@ -79,9 +127,10 @@ def _number_value(text: str) -> Optional[Decimal]:
 
 
 def numbers_in(text: str) -> Dict[Decimal, str]:
-    """Figures in a text by value, so that "$1,250.00", "1250" and "1.25k" are the same figure."""
+    """Figures in a text by value, so that "$1,250.00", "1250", "१,२५०" and "1.25k" are the same figure."""
+    norm = normalize_digits(text)
     found: Dict[Decimal, str] = {}
-    for match in _NUMBER.finditer(text):
+    for match in _NUMBER.finditer(norm):
         value = _number_value(match.group())
         if value is not None:
             found.setdefault(value, match.group().strip())
@@ -89,20 +138,28 @@ def numbers_in(text: str) -> Dict[Decimal, str]:
 
 
 def _numbers_stated(text: str) -> Set[Decimal]:
-    words = re.findall(r"[a-z]+(?:-[a-z]+)?", text.lower())
+    words = unicode_words(text)
     return set(numbers_in(text)) | {Decimal(_NUMBER_WORDS[w]).normalize() for w in words if w in _NUMBER_WORDS}
 
 
 def content_words(text: str) -> Set[str]:
-    """Meaningful words without endings, and figures by value."""
-    words = re.findall(r"[a-z][a-z0-9\-]*", _NUMBER.sub(" ", text).lower())
-    return {_stem(w) for w in words if w not in _STOPWORDS and len(w) > 1} | {str(n) for n in numbers_in(text)}
+    """Meaningful Unicode-aware words without English endings, and figures by value."""
+    norm = normalize_digits(unicodedata.normalize("NFC", text))
+    stripped = _NUMBER.sub(" ", norm)
+    words = unicode_words(stripped)
+    return {_stem(w) for w in words if w not in _STOPWORDS and len(w) > 1 and not w.isdigit()} | {
+        str(n) for n in numbers_in(norm)
+    }
 
 
 def split_sentences(text: str) -> List[str]:
-    # "…is $250. [1] Next" -> "…is $250 [1]. Next": keep the marker with its sentence
-    text = re.sub(r"([.!?])\s*((?:\[\^?\d+\]\s*)+)", lambda m: f" {m.group(2).strip()}{m.group(1)} ", text)
-    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[*\-•])|\n+", text)
+    # Keep citation markers with their sentence across ASCII and Unicode sentence terminators
+    text = re.sub(
+        rf"({_SENTENCE_END})\s*((?:\[\^?\d+\]\s*)+)",
+        lambda m: f" {m.group(2).strip()}{m.group(1)} ",
+        text,
+    )
+    parts = re.split(rf"(?<={_SENTENCE_END})\s+|\n+", text)
     return [p.strip() for p in parts if p and p.strip()]
 
 
@@ -134,7 +191,7 @@ def _word_support(claim: str, passage: Passage) -> float:
     closest = max(sentences, key=lambda s: len(words & content_words(s)), default="")
 
     def negated(text: str) -> bool:
-        return bool(_NEGATIONS & set(re.findall(r"[a-z]+", text.lower().replace("n't", " not"))))
+        return bool(_NEGATIONS & set(unicode_words(text.lower().replace("n't", " not"), extra_chars="")))
 
     return 0.0 if negated(claim) != negated(closest) else support
 

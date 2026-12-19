@@ -9,6 +9,7 @@ from typing import Any, Collection, Dict, List, Optional, Tuple
 from collections import Counter
 
 from packages.rag.access import is_visible
+from packages.rag.grounding import unicode_words
 
 
 class BM25Retriever:
@@ -25,8 +26,8 @@ class BM25Retriever:
         self.documents: List[Dict[str, Any]] = []
 
     def _tokenize(self, text: str) -> List[str]:
-        """Simple, robust alphanumeric tokenization."""
-        return re.findall(r"\b[a-zA-Z0-9_\-\$]+\b", text.lower())
+        """Unicode-aware tokenization preserving combining marks (Hindi, Tamil, Arabic, German, English)."""
+        return unicode_words(text, extra_chars="_-$")
 
     def index_documents(self, documents: List[Dict[str, Any]], text_key: str = "content") -> None:
         """
