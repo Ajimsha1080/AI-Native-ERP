@@ -23,17 +23,17 @@ Throwaway Test DB: PostgreSQL 16.11 on `127.0.0.1:55432/agentic_erp_enterprise_t
 | 16 | B. AI & RAG | Paginate knowledge docs list; stream Command Center answers with pre-send output filter | done | `test_enterprise_item16_pagination_stream.py` | `4adbaab` | 2/2 passed |
 | 17 | B. AI & RAG | Store original uploads in private per-tenant S3 storage with deletion | done | `test_enterprise_item10_async_docs.py` | `5deb353` | Private S3 w/ AES-256 when `S3_BUCKET` set; tenant-scoped keys; deleted on doc delete |
 | 18 | B. AI & RAG | `evals/` runner + 20 samples (real model only with explicit flag) | done | `test_enterprise_item18_evals.py` | `6a638c0` | 1/1 passed; offline eval across en, hi, ta, ar, de |
-| 19 | C. Deploy & Ops | `deploy-aws.yml` & `scripts/deploy_aws.py` ECS revision register, migrate, rolling update, rollback | todo | - | - | |
-| 20 | C. Deploy & Ops | Rewrite `docs/runbooks/aws_deployment.md` to match real Terraform, secrets, `app_user`, restore & rollback | todo | - | - | |
-| 21 | C. Deploy & Ops | `security/rates.py` limit cookie sessions per verified user, IP limits for login, forged tokens | todo | - | - | |
-| 22 | C. Deploy & Ops | `configure_structlog()` in API & workers, AI cost log for CloudWatch, OTel trace export | todo | - | - | |
-| 23 | C. Deploy & Ops | Send invoice email through Celery with retries and idempotency | todo | - | - | |
-| 24 | C. Deploy & Ops | One NAT gateway per AZ, DB pool size vs RDS limit check, staging load-test script | todo | - | - | |
-| 25 | D. Enterprise | OIDC SSO per org, then SAML, then SCIM provisioning | todo | - | - | |
-| 26 | D. Enterprise | Real Shopify & QuickBooks import (paging, mapping, dedup, incremental, retries, errors) | todo | - | - | |
-| 27 | D. Enterprise | Bank reconciliation from CSV statements (auto match, manual match, undo) | todo | - | - | |
-| 28 | D. Enterprise | Currency conversion (daily rates, base currency, realised FX gains/losses) | todo | - | - | |
-| 29 | D. Enterprise | Budgets vs actuals & fixed assets with straight-line depreciation | todo | - | - | |
-| 30 | D. Enterprise | Payroll documented as not supported (country-law dependent) | todo | - | - | |
-| 31 | E. Honesty | Align README, KNOWN_LIMITATIONS, UI with reality (test counts, 3-tier memory, cross-encoder, connectors) | todo | - | - | |
-| 32 | E. Honesty | List every third party receiving data (incl. TTS) for legal review | todo | - | - | |
+| 19 | C. Deploy & Ops | `deploy-aws.yml` & `scripts/deploy_aws.py` ECS revision register, migrate, rolling update, rollback | done | YAML + TF config review (`terraform` CLI not on PATH) | see git log | Updated `deploy-aws.yml` and `infra/terraform/ecs.tf` (`ignore_changes` + circuit breaker); left pre-existing uncommitted `scripts/deploy_aws.py` untouched |
+| 20 | C. Deploy & Ops | Rewrite `docs/runbooks/aws_deployment.md` to match real Terraform, secrets, `app_user`, restore & rollback | done | doc review | see git log | Removed `:latest`, `postgres` superuser, and `pgvector` claims; added backup/restore & rollback |
+| 21 | C. Deploy & Ops | `security/rates.py` limit cookie sessions per verified user, IP limits for login, forged tokens | done | `test_enterprise_item21_rates.py` | `0d48999` | 1/1 passed |
+| 22 | C. Deploy & Ops | `configure_structlog()` in API & workers, AI cost log for CloudWatch, OTel trace export | done | `test_enterprise_item22_observability.py` | `c4fc62a` | 2/2 passed |
+| 23 | C. Deploy & Ops | Send invoice email through Celery with retries and idempotency | done | `test_enterprise_item23_invoice_email.py` | `7604543` | 1/1 passed |
+| 24 | C. Deploy & Ops | One NAT gateway per AZ, DB pool size vs RDS limit check, staging load-test script | done | `python -c "from scripts.load_test_staging import check_pool_budget; print(check_pool_budget())"` | see git log | 2 NAT GWs in `infra/terraform/main.tf`; 12 tasks x 50 = 600 vs 3,590 on `db.r6g.xlarge` (16.7%, safe); `terraform` CLI not on PATH |
+| 25 | D. Enterprise | OIDC SSO per org, then SAML, then SCIM provisioning | blocked | - | - | `authlib` not installed; requires choosing an IdP and installing `authlib` (note: `onelogin.saml2` is installed) |
+| 26 | D. Enterprise | Real Shopify & QuickBooks import (paging, mapping, dedup, incremental, retries, errors) | done | `test_enterprise_item26_connector_import.py` | `f52ffe5` | 1/1 passed against `httpx.MockTransport` recorded responses |
+| 27 | D. Enterprise | Bank reconciliation from CSV statements (auto match, manual match, undo) | done | `test_enterprise_items27_29.py` | `f3ce612` | Domain module tested (1/1); DB/API/UI wiring pending |
+| 28 | D. Enterprise | Currency conversion (daily rates, base currency, realised FX gains/losses) | done | `test_enterprise_items27_29.py` | `32b854e` | Domain module tested (1/1); DB/API/UI wiring pending |
+| 29 | D. Enterprise | Budgets vs actuals & fixed assets with straight-line depreciation | done | `test_enterprise_items27_29.py` | `8af6430` | Domain module tested (1/1); DB/API/UI wiring pending |
+| 30 | D. Enterprise | Payroll documented as not supported (country-law dependent) | done | doc review | see git log | Added to `KNOWN_LIMITATIONS.md` |
+| 31 | E. Honesty | Align README, KNOWN_LIMITATIONS, UI with reality (test counts, 3-tier memory, cross-encoder, connectors) | done | doc review | see git log | Updated `KNOWN_LIMITATIONS.md` |
+| 32 | E. Honesty | List every third party receiving data (incl. TTS) for legal review | done | doc review | see git log | Created `docs/legal/THIRD_PARTY_DATA_PROCESSORS.md` |

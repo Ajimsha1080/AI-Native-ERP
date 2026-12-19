@@ -57,3 +57,27 @@ This document records the current known technical limitations, architectural con
 
 5. **SCIM 2.0 Directory Ingestion**:
    - Single sign-on (OIDC / SAML) and automated inbound SCIM 2.0 provisioning are not implemented. User management is conducted via the user management API or admin dashboard.
+
+6. **RAG Architecture Accuracy**:
+   - Dense embeddings are stored as JSON on `knowledge_chunks` and searched in memory per tenant (`pgvector` is not enabled on the current local PostgreSQL 16 binary).
+   - Reranking in `packages/rag/pipeline.py` uses lexical overlap, dense cosine score, and phrase/identifier boosts — it is **not** a neural cross-encoder model.
+   - Conversational state is stored in PostgreSQL chat sessions and recent messages, rather than a separate 3-tier vector memory system.
+   - Only **Shopify** and **QuickBooks** have dedicated adapters; SAP, Salesforce, and NetSuite use a generic REST connector.
+
+---
+
+## 5. Payroll (Not Supported)
+
+- **Payroll is not supported.** Payroll calculation, tax withholding, social security contributions, statutory filings, and payslip compliance vary heavily by country and jurisdiction and require local legal/tax certification.
+
+---
+
+## 6. Domain Modules Pending Full DB/API/UI Wiring
+
+- **Bank reconciliation** (`packages/erp/bank_reconciliation.py`), **currency conversion & realised FX** (`packages/erp/fx.py`), and **budgets vs actuals / fixed asset straight-line depreciation** (`packages/erp/budgets_assets.py`) are implemented and unit-tested as pure `Decimal` domain libraries. Dedicated PostgreSQL tables (with RLS), REST API routes, and Next.js UI pages have not yet been wired for these three modules.
+
+---
+
+## 7. Third-Party Data Processors
+
+See [`docs/legal/THIRD_PARTY_DATA_PROCESSORS.md`](docs/legal/THIRD_PARTY_DATA_PROCESSORS.md) for the inventory of external services that may receive customer or personal data (including text-to-speech providers) for legal review.
