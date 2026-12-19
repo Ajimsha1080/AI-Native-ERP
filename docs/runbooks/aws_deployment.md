@@ -1,184 +1,135 @@
 # AWS Production Deployment Runbook
 
-This guide provides step-by-step instructions for deploying the **AI-Native Agentic ERP Platform** to Amazon Web Services (AWS) using our pre-written Terraform Infrastructure-as-Code (IaC), Docker container images, and Amazon ECS Fargate orchestration.
+This runbook matches the actual Terraform configuration in `infra/terraform/` and the CI/CD workflow in `.github/workflows/deploy-aws.yml`.
+
+## Architecture
+
+- **Edge:** Route 53 -> ALB (HTTPS 443 via ACM) -> Target Groups for `api` (port 8000) and `web` (port 3000)
+- **Compute (Private App Subnets):** ECS Fargate services:
+  - `${environment}-erp-api-service` (auto-scaling, `desired_count = 2`)
+  - `${environment}-erp-web-service` (auto-scaling, `desired_count = 2`)
+  - `${environment}-erp-worker-service` (Celery worker, `desired_count = 1`)
+  - `${environment}-erp-beat-service` (Celery beat, **must remain 1**, `minimum_healthy_percent = 0`, `maximum_percent = 100`)
+  - `${environment}-erp-migrate` (one-off Fargate task run before updating services)
+- **Networking:** Multi-AZ VPC with one NAT gateway per availability zone (see `infra/terraform/vpc.tf`).
+- **Data (Private Data Subnets):**
+  - RDS PostgreSQL 16 (Row-Level Security enforced for `app_user`; note: `pgvector` extension is **not** required or enabled by default — vectors are currently stored as JSON and searched in memory)
+  - ElastiCache Redis 7 (Celery broker/backend, rate limiting, caching)
+  - Private S3 bucket (`S3_BUCKET`) with AES-256 SSE for original uploaded documents (workers do **not** share disk with the API)
+
+All four ECS services have `deployment_circuit_breaker { enable = true, rollback = true }` and `lifecycle { ignore_changes = [task_definition] }`, so `terraform apply` does not revert commit-SHA revisions deployed by CI.
 
 ---
 
-## 🏛️ Architecture Overview
-
-The platform uses a hardened, multi-tier, high-availability architecture across multiple Availability Zones:
-
-```text
-                                [ Internet Users ]
-                                        │
-                                        ▼ (HTTPS: 443 / WAF Protected)
-                             [ AWS WAFv2 Web ACL ]
-                                        │
-                        [ Application Load Balancer (ALB) ]
-                         ├── /api/*, /health ──► [ FastAPI Backend Target Group ]
-                         └── /*              ──► [ Next.js Web Target Group ]
-                                        │
-           ┌────────────────────────────┴────────────────────────────┐
-           ▼ (Private App Subnets)                                   ▼
- [ ECS Fargate API Tasks ]                                 [ ECS Fargate Web Tasks ]
- (Auto-scaling: 2 - 10 tasks)                              (Auto-scaling: 2 - 6 tasks)
-           │
-           ├────────────────────────────┐
-           ▼                            ▼ (Private App Subnet)
- [ ECS Celery Worker Tasks ]   [ AWS Secrets Manager + KMS ]
-           │
-           ├─────────────────────────────────────────┐
-           ▼ (Private Data Subnets)                  ▼ (Private Data Subnets)
- [ RDS PostgreSQL 16 (Multi-AZ) ]          [ ElastiCache Redis 7 Cluster ]
- (pgvector + Row-Level Security RLS)        (In-transit & At-rest Encryption)
-```
-
----
-
-## 📋 Prerequisites
-
-Before starting deployment, ensure you have:
-
-1. **AWS CLI v2** installed and configured:
-   ```bash
-   aws configure
-   ```
-2. **Terraform >= 1.5.0** installed.
-3. **Docker** installed for building and pushing container images.
-4. An active **Domain Name** managed in AWS Route 53 with an **ACM TLS Certificate**.
-
----
-
-## 🚀 Deployment Steps
-
-### Step 1: Initialize and Apply Terraform Infrastructure
-
-Navigate to the `infra/terraform` directory:
+## 1. Provision Infrastructure
 
 ```bash
 cd infra/terraform
+terraform init
+terraform plan \
+  -var="environment=production" \
+  -var="image_tag=<COMMIT_SHA>" \
+  -var="acm_certificate_arn=arn:aws:acm:us-east-1:<ACCOUNT_ID>:certificate/<CERT_ID>" \
+  -var="smtp_host=email-smtp.us-east-1.amazonaws.com" \
+  -var="smtp_port=587" \
+  -var="email_from=no-reply@example.com" \
+  -out=tfplan
+terraform apply tfplan
 ```
-
-1. **Initialize Terraform & Remote S3 State**:
-   ```bash
-   terraform init
-   ```
-   *(Ensure the S3 bucket and DynamoDB lock table specified in `main.tf` exist, or use a local backend for initial testing).*
-
-2. **Plan Infrastructure**:
-   ```bash
-   terraform plan -var="environment=production" -var="acm_certificate_arn=arn:aws:acm:us-east-1:YOUR_ACCOUNT_ID:certificate/YOUR_CERT_ID" -out=tfplan
-   ```
-
-3. **Provision Resources**:
-   ```bash
-   terraform apply tfplan
-   ```
-
-Outputs will display:
-- `alb_dns_name`: Public URL of the load balancer.
-- `rds_endpoint`: PostgreSQL connection endpoint.
-- `redis_primary_endpoint`: Redis cache endpoint.
-- `api_ecr_url`: ECR repository for the FastAPI API.
-- `web_ecr_url`: ECR repository for the Next.js frontend.
-- `secrets_manager_arn`: Application secrets vault.
 
 ---
 
-### Step 2: Configure Application Secrets in AWS Secrets Manager
+## 2. Configure Secrets in AWS Secrets Manager
 
-Populate the secrets template created by Terraform:
+Never put the RDS owner/superuser credentials in `DATABASE_URL`. The API and workers connect as the restricted `app_user` role (`NOSUPERUSER NOBYPASSRLS`) so PostgreSQL Row-Level Security applies. Only the one-off migrate task uses `MIGRATION_DATABASE_URL`.
 
 ```bash
 aws secretsmanager put-secret-value \
   --secret-id "production/agentic-erp/app-secrets" \
   --secret-string '{
-    "DATABASE_URL": "postgresql+asyncpg://postgres:YOUR_DB_PASSWORD@YOUR_RDS_ENDPOINT:5432/agentic_platform",
-    "SECRET_KEY": "YOUR_STRONG_CRYPTOGRAPHIC_KEY_MIN_32_CHARS",
-    "REDIS_URL": "rediss://YOUR_REDIS_ENDPOINT:6379/0",
-    "STRIPE_SECRET_KEY": "sk_live_...",
-    "STRIPE_WEBHOOK_SECRET": "whsec_...",
-    "OPENAI_API_KEY": "sk-...",
-    "LANGCHAIN_API_KEY": "lsv2_pt_..."
+    "DATABASE_URL": "postgresql+asyncpg://app_user:<APP_DB_PASSWORD>@<RDS_ENDPOINT>:5432/agentic_platform",
+    "MIGRATION_DATABASE_URL": "postgresql+asyncpg://<OWNER_USER>:<OWNER_PASSWORD>@<RDS_ENDPOINT>:5432/agentic_platform",
+    "APP_DB_PASSWORD": "<APP_DB_PASSWORD>",
+    "SECRET_KEY": "<MIN_32_CHAR_RANDOM_SECRET>",
+    "ENCRYPTION_KEY": "<FERNET_KEY>",
+    "REDIS_URL": "rediss://<REDIS_ENDPOINT>:6379/0",
+    "STORAGE_TYPE": "s3",
+    "S3_BUCKET": "<PRIVATE_UPLOADS_BUCKET>",
+    "SMTP_HOST": "<SMTP_HOST>",
+    "SMTP_PORT": "587",
+    "SMTP_USER": "<SMTP_USER>",
+    "SMTP_PASSWORD": "<SMTP_PASSWORD>",
+    "EMAIL_FROM": "no-reply@example.com",
+    "STRIPE_SECRET_KEY": "<STRIPE_SECRET_KEY>",
+    "STRIPE_WEBHOOK_SECRET": "<STRIPE_WEBHOOK_SECRET>",
+    "STRIPE_PRICE_ID_PRO": "<PRICE_ID_PRO>",
+    "STRIPE_PRICE_ID_ENTERPRISE": "<PRICE_ID_ENTERPRISE>",
+    "OPENAI_API_KEY": "<OPENAI_API_KEY>"
   }'
 ```
 
 ---
 
-### Step 3: Build & Push Container Images to Amazon ECR
+## 3. Automated Deployment (Commit-SHA Tag)
 
-1. **Authenticate Docker with Amazon ECR**:
-   ```bash
-   aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin $(terraform output -raw api_ecr_url | cut -d/ -f1)
-   ```
-
-2. **Build and Push Backend API Image**:
-   ```bash
-   # From repository root
-   docker build -t $(terraform output -raw api_ecr_url):latest .
-   docker push $(terraform output -raw api_ecr_url):latest
-   ```
-
-3. **Build and Push Frontend Web Image**:
-   ```bash
-   docker build -t $(terraform output -raw web_ecr_url):latest ./apps/web
-   docker push $(terraform output -raw web_ecr_url):latest
-   ```
+`.github/workflows/deploy-aws.yml` performs:
+1. Build and push `api` and `web` images tagged with the exact commit SHA (`$IMAGE_TAG`), **never** `:latest`.
+2. Record current task definition ARNs for `api`, `web`, `worker`, and `beat`.
+3. Register new task definition revisions pointing to `:$IMAGE_TAG` for `migrate`, `api`, `web`, `worker`, and `beat`.
+4. Run `${environment}-erp-migrate` with the new revision and wait for exit code `0` before touching services.
+5. Update `api`, `web`, `worker`, and `beat` services to the new revisions and wait for `services-stable`.
+6. On stabilization failure, automatically roll all four services back to their previous task definition ARNs.
 
 ---
 
-### Step 4: Run Initial Database Migrations (Alembic)
+## 4. Database Backup & Restore
 
-Run the one-off Alembic migration task on ECS Fargate to prepare all 68 tenant tables and RLS policies:
-
+### Automated / On-Demand Snapshot
 ```bash
-aws ecs run-task \
-  --cluster production-agentic-erp-cluster \
-  --task-definition production-erp-api \
-  --launch-type FARGATE \
-  --network-configuration "awsvpcConfiguration={subnets=[SUBNET_ID],securityGroups=[APP_SG_ID],assignPublicIp=ENABLED}" \
-  --overrides '{"containerOverrides": [{"name": "api", "command": ["alembic", "upgrade", "head"]}]}'
+aws rds create-db-snapshot \
+  --db-instance-identifier <RDS_INSTANCE_ID> \
+  --db-snapshot-identifier "erp-manual-$(date +%Y%m%d%H%M)"
 ```
 
----
-
-### Step 5: Trigger Zero-Downtime ECS Rolling Deployments
-
-Force deployment so the running ECS tasks pull the newly published images:
-
+### Logical Backup (`pg_dump`)
 ```bash
-aws ecs update-service --cluster production-agentic-erp-cluster --service production-erp-api-service --force-new-deployment
-aws ecs update-service --cluster production-agentic-erp-cluster --service production-erp-web-service --force-new-deployment
-aws ecs update-service --cluster production-agentic-erp-cluster --service production-erp-worker-service --force-new-deployment
+pg_dump --format=custom --no-owner --no-privileges "$MIGRATION_DATABASE_URL" -f backup.dump
 ```
 
----
-
-### Step 6: Post-Deployment Smoke Tests & Health Check
-
-1. **ALB Public Health Check**:
-   ```bash
-   curl -I https://<YOUR_ALB_DNS_OR_DOMAIN>/health
-   # Expected: HTTP/2 200 OK
-   ```
-
-2. **LangSmith Tracing Diagnostic**:
-   ```bash
-   curl -s -H "Authorization: Bearer <ADMIN_JWT>" https://<YOUR_DOMAIN>/api/v1/compliance/langsmith/status | jq .
-   ```
-
-3. **Prometheus Telemetry Metrics**:
-   ```bash
-   curl -s https://<YOUR_DOMAIN>/metrics | head -n 20
-   ```
+### Restore & Re-Apply App Role Grants
+1. Restore the RDS snapshot to a **new** DB instance (or restore `backup.dump` with `pg_restore --clean --if-exists --no-owner --dbname="$RESTORE_URL" backup.dump`).
+2. Re-run Alembic migrations (`python -m alembic upgrade head`) as the owner role.
+3. Verify `app_user` exists with `NOSUPERUSER NOBYPASSRLS` and has `SELECT, INSERT, UPDATE, DELETE` on all tables and `USAGE, SELECT` on all sequences in `public`.
+4. Verify RLS is active on tenant tables (`SELECT relname, relrowsecurity FROM pg_class WHERE relkind = 'r' AND relrowsecurity = true;`).
+5. Point `DATABASE_URL` and `MIGRATION_DATABASE_URL` to the restored endpoint and force a new deployment of `api`, `worker`, and `beat`.
 
 ---
 
-## 🔄 Automated CI/CD Deployment with GitHub Actions
+## 5. Manual Rollback
 
-The repository includes [`.github/workflows/deploy-aws.yml`](../../.github/workflows/deploy-aws.yml). Every push to `main` automatically:
-1. Builds both backend and frontend container images.
-2. Pushes versioned tags to AWS ECR.
-3. Automatically triggers Alembic database migrations.
-4. Executes zero-downtime rolling updates on ECS Fargate.
-5. Verifies end-to-end health check status on the ALB.
+1. List previous task definition revisions:
+   ```bash
+   aws ecs list-task-definitions --family-prefix production-erp-api --sort DESC --max-items 5
+   ```
+2. Update each service back to its previous known-good revision ARN:
+   ```bash
+   for svc in api web worker beat; do
+     aws ecs update-service \
+       --cluster production-agentic-erp-cluster \
+       --service "production-erp-${svc}-service" \
+       --task-definition "<PREVIOUS_${svc}_TD_ARN>" \
+       --force-new-deployment
+   done
+   aws ecs wait services-stable --cluster production-agentic-erp-cluster \
+     --services production-erp-api-service production-erp-web-service production-erp-worker-service production-erp-beat-service
+   ```
+3. Only downgrade Alembic migrations if a schema change is explicitly backwards-incompatible and you have a verified snapshot.
+
+---
+
+## 6. Post-Deploy Verification
+
+- `GET https://<ALB_DNS>/health` returns HTTP `200`.
+- `GET https://<ALB_DNS>/ready` returns HTTP `200` (DB and Redis reachable).
+- CloudWatch alarms in `infra/terraform/cloudwatch.tf` show `OK`.
+- Confirm Celery `worker` and `beat` each have running count `1` (never 2 beat tasks).
