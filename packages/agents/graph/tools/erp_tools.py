@@ -143,14 +143,27 @@ async def tool_list_invoices(organization_id: UUID) -> List[Dict[str, Any]]:
 
 
 def _open_invoices_query(organization_id: UUID):
-    """Issued invoices with the amount still owed, for those not fully paid."""
+    """Issued invoices with the amount still owed (after payments and issued credit notes)."""
+    from packages.database.models.erp.sales import CreditNote, CreditNoteStatus
+
     paid = (
         select(func.coalesce(func.sum(Payment.amount), 0))
         .where(Payment.invoice_id == Invoice.id)
         .correlate(Invoice)
         .scalar_subquery()
     )
-    return select(Invoice, (Invoice.total_amount - paid).label("outstanding")).where(
+    credited = (
+        select(func.coalesce(func.sum(CreditNote.total_amount), 0))
+        .where(
+            CreditNote.invoice_id == Invoice.id,
+            CreditNote.organization_id == organization_id,
+            CreditNote.is_deleted == False,  # noqa: E712
+            CreditNote.status.in_([CreditNoteStatus.ISSUED, CreditNoteStatus.REFUNDED]),
+        )
+        .correlate(Invoice)
+        .scalar_subquery()
+    )
+    return select(Invoice, (Invoice.total_amount - paid - credited).label("outstanding")).where(
         Invoice.organization_id == organization_id,
         Invoice.is_deleted == False,  # noqa: E712
         Invoice.status.in_([InvoiceStatus.SENT, InvoiceStatus.OVERDUE]),
@@ -200,6 +213,19 @@ async def tool_revenue_summary(organization_id: UUID) -> Dict[str, Any]:
             .group_by(Invoice.currency)
         )
         paid = {currency: amount for currency, amount in collected.all()}
+        from packages.database.models.erp.sales import CreditNote, CreditNoteStatus
+        credit_rows = await session.execute(
+            select(Invoice.currency, func.sum(CreditNote.total_amount))
+            .join(CreditNote, CreditNote.invoice_id == Invoice.id)
+            .where(
+                *live,
+                CreditNote.organization_id == organization_id,
+                CreditNote.is_deleted == False,  # noqa: E712
+                CreditNote.status.in_([CreditNoteStatus.ISSUED, CreditNoteStatus.REFUNDED]),
+            )
+            .group_by(Invoice.currency)
+        )
+        credited = {currency: amount for currency, amount in credit_rows.all()}
         return {
             "by_currency": [
                 {
@@ -207,7 +233,8 @@ async def tool_revenue_summary(organization_id: UUID) -> Dict[str, Any]:
                     "invoice_count": count,
                     "invoiced": float(total),
                     "collected": float(paid.get(currency, 0)),
-                    "outstanding": float(total - paid.get(currency, 0)),
+                    "credited": float(credited.get(currency, 0)),
+                    "outstanding": float(max(0, total - paid.get(currency, 0) - credited.get(currency, 0))),
                 }
                 for currency, count, total in invoiced.all()
             ]

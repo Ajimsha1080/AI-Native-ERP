@@ -18,7 +18,9 @@ from packages.database.models import (
     Action, ActionStatus, AuditEvent, Document, Workflow
 )
 from packages.database.models.erp.inventory import Product, Warehouse, StockLevel, StockMovement
-from packages.database.models.erp.sales import Customer, SalesOrder, Invoice, InvoiceStatus, OrderStatus
+from packages.database.models.erp.sales import (
+    CreditNote, CreditNoteStatus, Customer, Invoice, InvoiceStatus, OrderStatus, Payment, SalesOrder,
+)
 from packages.database.models.erp.purchasing import Vendor, PurchaseOrder, PurchaseOrderLine, POStatus
 from packages.database.models.erp.accounting import Account, AccountType, JournalEntry, JournalLine, EntryStatus
 from packages.database.models.audit import LOGIN_FAILED
@@ -181,6 +183,35 @@ async def get_finance_data(
     ).order_by(desc(Invoice.issue_date)).limit(100)
     invoices_res = (await db.execute(stmt_invoices)).scalars().all()
 
+    # Payments and issued/refunded credit notes reduce Accounts Receivable
+    open_inv_ids = [
+        inv.id for inv in invoices_res if inv.status in [InvoiceStatus.SENT, InvoiceStatus.OVERDUE, "sent", "overdue"]
+    ]
+    paid_by_inv: Dict[Any, float] = {}
+    credited_by_inv: Dict[Any, float] = {}
+    if open_inv_ids:
+        for inv_id, amt in (
+            await db.execute(
+                select(Payment.invoice_id, func.coalesce(func.sum(Payment.amount), 0))
+                .where(Payment.organization_id == org_id, Payment.invoice_id.in_(open_inv_ids))
+                .group_by(Payment.invoice_id)
+            )
+        ).all():
+            paid_by_inv[inv_id] = float(amt or 0.0)
+        for inv_id, amt in (
+            await db.execute(
+                select(CreditNote.invoice_id, func.coalesce(func.sum(CreditNote.total_amount), 0))
+                .where(
+                    CreditNote.organization_id == org_id,
+                    CreditNote.invoice_id.in_(open_inv_ids),
+                    CreditNote.is_deleted == False,
+                    CreditNote.status.in_([CreditNoteStatus.ISSUED, CreditNoteStatus.REFUNDED]),
+                )
+                .group_by(CreditNote.invoice_id)
+            )
+        ).all():
+            credited_by_inv[inv_id] = float(amt or 0.0)
+
     rev_by_curr: Dict[str, float] = {}
     ar_by_curr: Dict[str, float] = {}
     for inv in invoices_res:
@@ -188,7 +219,11 @@ async def get_finance_data(
         if inv.status in [InvoiceStatus.PAID, "paid"]:
             rev_by_curr[c] = rev_by_curr.get(c, 0.0) + float((inv.total_amount or 0) - (inv.tax_amount or 0))
         elif inv.status in [InvoiceStatus.SENT, InvoiceStatus.OVERDUE, "sent", "overdue"]:
-            ar_by_curr[c] = ar_by_curr.get(c, 0.0) + float(inv.total_amount or 0)
+            outstanding = max(
+                0.0,
+                float(inv.total_amount or 0) - paid_by_inv.get(inv.id, 0.0) - credited_by_inv.get(inv.id, 0.0),
+            )
+            ar_by_curr[c] = ar_by_curr.get(c, 0.0) + outstanding
 
     # 2. Open Purchase Orders for Accounts Payable (per currency)
     stmt_pos = (

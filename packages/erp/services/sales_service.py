@@ -320,6 +320,9 @@ class SalesService:
         await self.session.commit()
         return refund
 
+    async def ar_aging_report(self, organization_id: UUID, as_of: Optional[date] = None) -> Dict[str, Any]:
+        return await self.repo.ar_aging_report(organization_id, as_of=as_of)
+
     async def create_customer_return(self, **kwargs) -> CustomerReturn:
         ret = await self.repo.create_customer_return(**kwargs)
         await self.session.commit()

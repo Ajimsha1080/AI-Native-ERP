@@ -332,8 +332,42 @@ async def issue_credit_note(credit_note_id: UUID, current_user: Manager, db: Ten
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
-@router.post("/refunds", response_model=RefundResponse, status_code=status.HTTP_201_CREATED)
+@router.get("/aging")
+async def get_ar_aging(
+    current_user: CurrentUser,
+    db: TenantDB,
+    as_of: Optional[date] = None,
+):
+    return await SalesService(db).ar_aging_report(current_user.org_id, as_of=as_of)
+
+
+@router.post(
+    "/refunds",
+    response_model=RefundResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={202: {"model": ApprovalPending}},
+)
 async def record_refund(body: RefundCreate, current_user: Manager, db: TenantDB):
+    cn = await SalesService(db).repo.get_credit_note(body.credit_note_id)
+    if cn is not None and cn.organization_id == current_user.org_id:
+        requires_second = cn.invoice_id is None or await needs_second_person(
+            db, current_user.org_id, body.amount, cn.currency
+        )
+        if requires_second:
+            return await request_second_person(
+                db,
+                current_user,
+                "record_refund",
+                {
+                    "credit_note_id": str(body.credit_note_id),
+                    "amount": str(body.amount),
+                    "currency": cn.currency,
+                    "refund_date": body.refund_date.isoformat(),
+                    "method": body.method,
+                    "reference": body.reference,
+                    "notes": body.notes,
+                },
+            )
     try:
         return await SalesService(db).record_refund(
             organization_id=current_user.org_id,

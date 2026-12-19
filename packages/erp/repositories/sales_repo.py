@@ -470,7 +470,13 @@ class SalesRepository:
         if invoice.status in (InvoiceStatus.PAID, InvoiceStatus.VOID):
             raise ErpValidationError(f"Invoice {invoice.invoice_number} is already {invoice.status.value}.")
         amount = to_amount(amount, "Payment amount")
-        outstanding = invoice.total_amount - sum(p.amount for p in invoice.payments)
+        credited = await self._invoice_credit_notes_total(
+            organization_id, invoice_id, statuses=(CreditNoteStatus.ISSUED, CreditNoteStatus.REFUNDED)
+        )
+        outstanding = max(
+            Decimal("0"),
+            invoice.total_amount - sum((p.amount for p in invoice.payments), Decimal("0")) - credited,
+        )
         if amount > outstanding:
             raise ErpValidationError(
                 f"Payment of {amount} exceeds the outstanding balance of {outstanding} "
@@ -529,6 +535,122 @@ class SalesRepository:
 
     # ── Credit Notes & Refunds ────────────────────────────────
 
+    async def _invoice_credit_notes_total(
+        self,
+        organization_id: UUID,
+        invoice_id: UUID,
+        statuses: Optional[tuple] = None,
+        exclude_id: Optional[UUID] = None,
+    ) -> Decimal:
+        q = select(func.coalesce(func.sum(CreditNote.total_amount), 0)).where(
+            CreditNote.organization_id == organization_id,
+            CreditNote.invoice_id == invoice_id,
+            CreditNote.is_deleted == False,
+        )
+        if statuses is not None:
+            q = q.where(CreditNote.status.in_(statuses))
+        else:
+            q = q.where(CreditNote.status != CreditNoteStatus.VOID)
+        if exclude_id is not None:
+            q = q.where(CreditNote.id != exclude_id)
+        return Decimal(str((await self._session.execute(q)).scalar_one() or 0))
+
+    async def _invoice_refunds_total(self, organization_id: UUID, invoice_id: UUID) -> Decimal:
+        q = (
+            select(func.coalesce(func.sum(Refund.amount), 0))
+            .join(CreditNote, Refund.credit_note_id == CreditNote.id)
+            .where(
+                Refund.organization_id == organization_id,
+                CreditNote.organization_id == organization_id,
+                CreditNote.invoice_id == invoice_id,
+                CreditNote.is_deleted == False,
+            )
+        )
+        return Decimal(str((await self._session.execute(q)).scalar_one() or 0))
+
+    async def ar_aging_report(self, organization_id: UUID, as_of: Optional[date] = None) -> Dict[str, Any]:
+        ref_date = as_of or date.today()
+        invoices = (
+            await self._session.execute(
+                select(Invoice, Customer.name)
+                .outerjoin(Customer, Invoice.customer_id == Customer.id)
+                .options(selectinload(Invoice.payments))
+                .where(
+                    Invoice.organization_id == organization_id,
+                    Invoice.is_deleted == False,
+                    Invoice.status.in_([InvoiceStatus.SENT, InvoiceStatus.OVERDUE]),
+                )
+            )
+        ).all()
+
+        cn_rows = (
+            await self._session.execute(
+                select(CreditNote.invoice_id, func.coalesce(func.sum(CreditNote.total_amount), 0))
+                .where(
+                    CreditNote.organization_id == organization_id,
+                    CreditNote.invoice_id.is_not(None),
+                    CreditNote.is_deleted == False,
+                    CreditNote.status.in_([CreditNoteStatus.ISSUED, CreditNoteStatus.REFUNDED]),
+                )
+                .group_by(CreditNote.invoice_id)
+            )
+        ).all()
+        credited_by_inv = {inv_id: Decimal(str(total or 0)) for inv_id, total in cn_rows}
+
+        buckets_by_currency: Dict[str, Dict[str, Decimal]] = {}
+        items = []
+        for inv, cust_name in invoices:
+            paid = sum((p.amount for p in inv.payments), Decimal("0"))
+            credited = credited_by_inv.get(inv.id, Decimal("0"))
+            outstanding = max(Decimal("0"), inv.total_amount - paid - credited)
+            if outstanding <= 0:
+                continue
+            days_past_due = (ref_date - inv.due_date).days
+            if days_past_due <= 0:
+                bucket = "current"
+            elif days_past_due <= 30:
+                bucket = "1_30"
+            elif days_past_due <= 60:
+                bucket = "31_60"
+            elif days_past_due <= 90:
+                bucket = "61_90"
+            else:
+                bucket = "90_plus"
+            curr = (inv.currency or "USD").upper()
+            bmap = buckets_by_currency.setdefault(
+                curr,
+                {
+                    "current": Decimal("0"),
+                    "1_30": Decimal("0"),
+                    "31_60": Decimal("0"),
+                    "61_90": Decimal("0"),
+                    "90_plus": Decimal("0"),
+                    "total": Decimal("0"),
+                },
+            )
+            bmap[bucket] += outstanding
+            bmap["total"] += outstanding
+            items.append({
+                "invoice_id": str(inv.id),
+                "invoice_number": inv.invoice_number,
+                "customer_id": str(inv.customer_id) if inv.customer_id else None,
+                "customer_name": cust_name,
+                "due_date": inv.due_date.isoformat(),
+                "currency": curr,
+                "outstanding": str(outstanding),
+                "bucket": bucket,
+                "days_past_due": max(0, days_past_due),
+            })
+
+        return {
+            "as_of": ref_date.isoformat(),
+            "by_currency": {
+                curr: {k: str(v) for k, v in bmap.items()}
+                for curr, bmap in buckets_by_currency.items()
+            },
+            "items": items,
+        }
+
     async def create_credit_note(
         self,
         organization_id: UUID,
@@ -543,12 +665,6 @@ class SalesRepository:
         if not lines:
             raise ErpValidationError("A credit note needs at least one line.")
         await require_in_tenant(self._session, Customer, organization_id, [customer_id], "Customer")
-        if invoice_id:
-            inv = await self.get_invoice(invoice_id)
-            if not inv or inv.organization_id != organization_id:
-                raise ErpValidationError("Invoice not found.")
-            if inv.customer_id and inv.customer_id != customer_id:
-                raise ErpValidationError("The credit note and invoice have different customers.")
 
         line_sum = tax_sum = Decimal("0")
         prepared = []
@@ -565,6 +681,25 @@ class SalesRepository:
 
         tax = ledger.money(tax_sum)
         total = ledger.money(line_sum) + tax
+        currency = (currency or "USD").upper()
+
+        if invoice_id:
+            try:
+                inv = await self._locked_invoice(organization_id, invoice_id)
+            except ValueError:
+                raise ErpValidationError("Invoice not found.")
+            if inv.customer_id and inv.customer_id != customer_id:
+                raise ErpValidationError("The credit note and invoice have different customers.")
+            inv_currency = (inv.currency or "USD").upper()
+            if currency != inv_currency:
+                raise ErpValidationError(
+                    f"Credit note currency ({currency}) must match invoice currency ({inv_currency})."
+                )
+            existing_cn = await self._invoice_credit_notes_total(organization_id, invoice_id)
+            if existing_cn + total > inv.total_amount:
+                raise ErpValidationError(
+                    f"Linked credit notes ({existing_cn + total}) exceed invoice total ({inv.total_amount})."
+                )
         cn = CreditNote(
             organization_id=organization_id,
             invoice_id=invoice_id,
@@ -628,6 +763,23 @@ class SalesRepository:
         if cn.status != CreditNoteStatus.DRAFT:
             raise ErpValidationError(f"Credit note {cn.credit_note_number} is already {cn.status.value}.")
 
+        if cn.invoice_id:
+            inv = await self._locked_invoice(organization_id, cn.invoice_id)
+            if (cn.currency or "USD").upper() != (inv.currency or "USD").upper():
+                raise ErpValidationError(
+                    f"Credit note currency ({cn.currency}) must match invoice currency ({inv.currency})."
+                )
+            existing_issued = await self._invoice_credit_notes_total(
+                organization_id,
+                cn.invoice_id,
+                statuses=(CreditNoteStatus.ISSUED, CreditNoteStatus.REFUNDED),
+                exclude_id=cn.id,
+            )
+            if existing_issued + cn.total_amount > inv.total_amount:
+                raise ErpValidationError(
+                    f"Issued credit notes ({existing_issued + cn.total_amount}) exceed invoice total ({inv.total_amount})."
+                )
+
         total, tax = cn.total_amount, cn.tax_amount
         await ledger.post(
             self._session,
@@ -666,7 +818,16 @@ class SalesRepository:
             raise ErpValidationError(f"Credit note {cn.credit_note_number} must be issued before refunding.")
 
         amount = to_amount(amount, "Refund amount")
-        outstanding = cn.total_amount - sum(r.amount for r in cn.refunds)
+        if cn.invoice_id:
+            inv = await self._locked_invoice(organization_id, cn.invoice_id)
+            total_paid = sum((p.amount for p in inv.payments), Decimal("0"))
+            existing_refunds = await self._invoice_refunds_total(organization_id, cn.invoice_id)
+            if existing_refunds + amount > total_paid:
+                raise ErpValidationError(
+                    f"Refund of {amount} would make total refunds ({existing_refunds + amount}) "
+                    f"exceed amount paid ({total_paid}) on invoice {inv.invoice_number}."
+                )
+        outstanding = cn.total_amount - sum((r.amount for r in cn.refunds), Decimal("0"))
         if amount > outstanding:
             raise ErpValidationError(f"Refund of {amount} exceeds remaining credit {outstanding}.")
 

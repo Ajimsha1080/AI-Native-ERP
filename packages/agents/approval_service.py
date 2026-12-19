@@ -231,6 +231,25 @@ async def execute_tool_action(
             "amount_paid": float(payment.amount),
         }
 
+    if tool_name == "record_refund":
+        credit_note_id = to_uuid(_required(inputs, "credit_note_id"), "Credit note")
+        repo = SalesRepository(session)
+        refund = await repo.record_refund(
+            organization_id=organization_id,
+            credit_note_id=credit_note_id,
+            amount=to_amount(_required(inputs, "amount"), "Refund amount"),
+            refund_date=_past_date(inputs.get("refund_date")),
+            method=inputs.get("method") or "wire_transfer",
+            reference=inputs.get("reference"),
+            notes=inputs.get("notes") or "Recorded through the approval workflow",
+            recorded_by_id=requested_by_id,
+        )
+        return {
+            "refund_id": str(refund.id),
+            "credit_note_id": str(credit_note_id),
+            "amount_refunded": float(refund.amount),
+        }
+
     if tool_name == "create_journal_entry":
         lines = [
             {
