@@ -251,6 +251,8 @@ class TenantKnowledgeGraph:
         self._nodes: Dict[str, Dict[str, EntityNode]] = {}
         # tenant_id -> {edge_id: RelationEdge}
         self._edges: Dict[str, Dict[str, RelationEdge]] = {}
+        # tenant_id -> {(source_id, target_id, relation_type): edge_id} (O(1) dedup index)
+        self._edge_keys: Dict[str, Dict[Tuple[str, str, str], str]] = {}
         # tenant_id -> {node_id: Set[edge_id]} (Adjacency index)
         self._adjacency: Dict[str, Dict[str, Set[str]]] = {}
         # tenant_id -> {alias_or_name.upper(): node_id}
@@ -261,6 +263,7 @@ class TenantKnowledgeGraph:
         if tenant_id not in self._nodes:
             self._nodes[tenant_id] = {}
             self._edges[tenant_id] = {}
+            self._edge_keys[tenant_id] = {}
             self._adjacency[tenant_id] = {}
             self._name_index[tenant_id] = {}
 
@@ -296,24 +299,22 @@ class TenantKnowledgeGraph:
             return node
 
     def add_edge(self, edge: RelationEdge) -> RelationEdge:
-        """Adds or updates a directed edge in the tenant's partition."""
+        """Adds or updates a directed edge in the tenant's partition in O(1) time."""
         with self._lock:
             tenant_id = edge.tenant_id
             self._ensure_tenant(tenant_id)
 
-            # Check for existing duplicate edge between same source, target, and relation
-            for existing_edge in self._edges[tenant_id].values():
-                if (
-                    existing_edge.source_id == edge.source_id
-                    and existing_edge.target_id == edge.target_id
-                    and existing_edge.relation_type == edge.relation_type
-                ):
-                    existing_edge.weight += 0.5
-                    if edge.chunk_id:
-                        existing_edge.properties.setdefault("chunk_ids", []).append(edge.chunk_id)
-                    return existing_edge
+            triple = (edge.source_id, edge.target_id, edge.relation_type)
+            existing_id = self._edge_keys[tenant_id].get(triple)
+            if existing_id is not None:
+                existing_edge = self._edges[tenant_id][existing_id]
+                existing_edge.weight += 0.5
+                if edge.chunk_id:
+                    existing_edge.properties.setdefault("chunk_ids", []).append(edge.chunk_id)
+                return existing_edge
 
             self._edges[tenant_id][edge.id] = edge
+            self._edge_keys[tenant_id][triple] = edge.id
 
             # Update adjacency
             self._adjacency[tenant_id].setdefault(edge.source_id, set()).add(edge.id)
@@ -484,11 +485,13 @@ class TenantKnowledgeGraph:
             if tenant_id:
                 self._nodes.pop(tenant_id, None)
                 self._edges.pop(tenant_id, None)
+                self._edge_keys.pop(tenant_id, None)
                 self._adjacency.pop(tenant_id, None)
                 self._name_index.pop(tenant_id, None)
             else:
                 self._nodes.clear()
                 self._edges.clear()
+                self._edge_keys.clear()
                 self._adjacency.clear()
                 self._name_index.clear()
 

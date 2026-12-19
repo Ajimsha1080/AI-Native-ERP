@@ -66,6 +66,48 @@ class TenantIndex:
                 self._engines.move_to_end(organization_id)
                 return cached[1]
 
+            # Incremental append: when only new chunks were added (no deletions) and within cap,
+            # fetch and index only the delta in a worker thread without blocking other requests.
+            if (
+                cached
+                and cached[0][1] is not None
+                and version[0] > cached[0][0]
+                and version[0] <= MAX_CHUNKS_PER_TENANT
+            ):
+                delta_rows = (
+                    await session.execute(
+                        self._tenant_chunks(
+                            select(
+                                KnowledgeChunk.id, KnowledgeChunk.content, KnowledgeChunk.embedding,
+                                KnowledgeChunk.chunk_index, KnowledgeChunk.meta_data, KnowledgeDocument.title,
+                            ),
+                            organization_id,
+                        )
+                        .where(KnowledgeChunk.created_at > cached[0][1])
+                        .order_by(KnowledgeChunk.created_at.asc(), KnowledgeChunk.chunk_index)
+                    )
+                ).all()
+                if len(delta_rows) == version[0] - cached[0][0]:
+                    tenant = str(organization_id)
+                    new_chunks = [
+                        {
+                            "id": str(chunk_id),
+                            "content": content,
+                            "embedding": np.asarray(embedding or [], dtype=np.float32),
+                            "document_title": title,
+                            "chunk_index": index,
+                            "department": (meta or {}).get("department", "global"),
+                            "tenant_id": tenant,
+                            "metadata": {"tenant_id": tenant},
+                        }
+                        for chunk_id, content, embedding, index, meta, title in delta_rows
+                    ]
+                    engine = cached[1]
+                    await asyncio.to_thread(self._append, engine, new_chunks)
+                    self._engines[organization_id] = (version, engine)
+                    self._engines.move_to_end(organization_id)
+                    return engine
+
             if version[0] > MAX_CHUNKS_PER_TENANT:
                 logger.warning(
                     "Organization %s has %d chunks; only the newest %d are searchable",
@@ -121,7 +163,23 @@ class TenantIndex:
         engine.sync_corpus_for_sparse(chunks)
         for chunk in chunks:
             chunk.pop("embedding", None)  # the vector store holds its own copy
+        engine._corpus_chunks = list(chunks)
         return engine
+
+    @staticmethod
+    def _append(engine: AdvancedRAGEngine, new_chunks: List[Dict[str, Any]]) -> None:
+        if not new_chunks:
+            return
+        with_emb = [c for c in new_chunks if len(c.get("embedding", [])) > 0]
+        if with_emb and hasattr(engine, "vector_store") and engine.vector_store is not None:
+            if hasattr(engine.vector_store, "upsert_chunks"):
+                engine.vector_store.upsert_chunks(with_emb)
+        existing = list(getattr(engine, "_corpus_chunks", []) or [])
+        for c in new_chunks:
+            c.pop("embedding", None)
+        merged = existing + new_chunks
+        engine.sync_corpus_for_sparse(merged)
+        engine._corpus_chunks = merged
 
 
 tenant_index = TenantIndex()
