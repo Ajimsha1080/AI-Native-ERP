@@ -783,6 +783,8 @@ async def stream_command(
         raise HTTPException(status_code=422, detail=rejection_reason)
     # Checked before streaming starts, while an error status can still be sent
     await check_token_budget(current_user.org_id)
+    # Release DB connection before streaming / waiting on the AI model
+    await db.commit()
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'step', 'content': 'Looking up your ERP data...'})}\n\n"
@@ -798,11 +800,16 @@ async def stream_command(
             logger.exception("Streamed command failed")
             yield f"data: {json.dumps({'type': 'error', 'content': 'The request could not be completed.'})}\n\n"
             return
-        yield f"data: {json.dumps({'type': 'token', 'content': result['response']})}\n\n"
+
+        # Apply output safety filter BEFORE any text is sent to the client
+        safe_response = guardrails.sanitize_output(str(result.get("response") or ""))
+        chunk_size = 64
+        for i in range(0, len(safe_response), chunk_size):
+            yield f"data: {json.dumps({'type': 'token', 'content': safe_response[i : i + chunk_size]})}\n\n"
         final_payload = {
             "type": "result",
-            "agent_name": (result["routed_to"] or "general_agent").replace("_", " ").title(),
-            "summary": result["response"],
+            "agent_name": (result.get("routed_to") or "general_agent").replace("_", " ").title(),
+            "summary": safe_response,
             "status": "Success",
         }
         yield f"data: {json.dumps(final_payload)}\n\n"

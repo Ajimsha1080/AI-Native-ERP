@@ -6,7 +6,7 @@ import time
 import uuid
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status, UploadFile, Form
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, desc, func, select, true
 from sqlalchemy.dialects.postgresql import insert
@@ -54,14 +54,26 @@ class QueryRequest(BaseModel):
 
 
 @router.get("/documents")
-async def list_documents(current_user: CurrentUser, db: TenantDB):
-    """List the knowledge documents that this member may read, including indexing status and errors."""
+async def list_documents(
+    response: Response,
+    current_user: CurrentUser,
+    db: TenantDB,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
+    """List the knowledge documents that this member may read, paginated, with status and errors."""
+    base_filter = (Document.organization_id == current_user.org_id, may_read(current_user))
+    total = int(
+        (await db.execute(select(func.count(Document.id)).where(*base_filter))).scalar_one() or 0
+    )
+    response.headers["X-Total-Count"] = str(total)
     stmt = (
         select(Document, KnowledgeDocument.status, KnowledgeDocument.processing_error)
         .outerjoin(KnowledgeDocument, KnowledgeDocument.document_id == Document.id)
-        .where(Document.organization_id == current_user.org_id, may_read(current_user))
+        .where(*base_filter)
         .order_by(desc(Document.created_at))
-        .limit(50)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     )
     res = await db.execute(stmt)
     return [
