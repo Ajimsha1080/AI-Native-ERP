@@ -76,16 +76,51 @@ jobs:
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
 
       # ------------------------------------------------------------------------
-      # 3. RUN DATABASE MIGRATIONS ON RDS (One-off Task)
+      # 3. REGISTER NEW TASK REVISIONS WITH COMMIT-SHA IMAGE TAG
+      # ------------------------------------------------------------------------
+      - name: Register Task Definition Revisions
+        id: register-tds
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          register_rev() {
+            local family="$1"
+            local image="$2"
+            aws ecs describe-task-definition --task-definition "$family" --query 'taskDefinition' \
+              | jq --arg IMG "$image" '
+                  del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+                  | .containerDefinitions[0].image = $IMG
+                ' > /tmp/"${family}.json"
+            aws ecs register-task-definition --cli-input-json "file:///tmp/${family}.json" \
+              --query 'taskDefinition.taskDefinitionArn' --output text
+          }
+
+          API_IMG="$ECR_REGISTRY/$PREFIX-agentic-erp-api:$IMAGE_TAG"
+          WEB_IMG="$ECR_REGISTRY/$PREFIX-agentic-erp-web:$IMAGE_TAG"
+
+          echo "prev_api=$(aws ecs describe-services --cluster "$CLUSTER_NAME" --services "$PREFIX-erp-api-service" --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+          echo "prev_web=$(aws ecs describe-services --cluster "$CLUSTER_NAME" --services "$PREFIX-erp-web-service" --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+          echo "prev_worker=$(aws ecs describe-services --cluster "$CLUSTER_NAME" --services "$PREFIX-erp-worker-service" --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+          echo "prev_beat=$(aws ecs describe-services --cluster "$CLUSTER_NAME" --services "$PREFIX-erp-beat-service" --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+
+          echo "migrate_td=$(register_rev "$PREFIX-erp-migrate" "$API_IMG")" >> "$GITHUB_OUTPUT"
+          echo "api_td=$(register_rev "$PREFIX-erp-api" "$API_IMG")" >> "$GITHUB_OUTPUT"
+          echo "web_td=$(register_rev "$PREFIX-erp-web" "$WEB_IMG")" >> "$GITHUB_OUTPUT"
+          echo "worker_td=$(register_rev "$PREFIX-erp-worker" "$API_IMG")" >> "$GITHUB_OUTPUT"
+          echo "beat_td=$(register_rev "$PREFIX-erp-beat" "$API_IMG")" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------------
+      # 4. RUN DATABASE MIGRATIONS ON RDS (Using the new commit-SHA revision)
       # ------------------------------------------------------------------------
       - name: Run Alembic Database Migrations
         env:
           NETWORK: "awsvpcConfiguration={subnets=[${{ secrets.AWS_APP_SUBNET_1 }}],securityGroups=[${{ secrets.AWS_APP_SG_ID }}],assignPublicIp=DISABLED}"
+          MIGRATE_TD: ${{ steps.register-tds.outputs.migrate_td }}
         run: |
           # The services are only updated after this task has ended successfully
           TASK_ARN=$(aws ecs run-task \
             --cluster "$CLUSTER_NAME" \
-            --task-definition "$PREFIX-erp-migrate" \
+            --task-definition "$MIGRATE_TD" \
             --launch-type FARGATE \
             --network-configuration "$NETWORK" \
             --query 'tasks[0].taskArn' --output text)
@@ -102,40 +137,29 @@ jobs:
           fi
 
       # ------------------------------------------------------------------------
-      # 4. ROLLING DEPLOY TO ECS SERVICES
+      # 5. ROLLING DEPLOY TO ECS SERVICES (WITH AUTOMATIC ROLLBACK ON FAILURE)
       # ------------------------------------------------------------------------
-      - name: Update ECS API Service
+      - name: Update ECS Services
         run: |
-          aws ecs update-service \
-            --cluster "$CLUSTER_NAME" \
-            --service "$PREFIX"-erp-api-service \
-            --force-new-deployment
-
-      - name: Update ECS Web Service
-        run: |
-          aws ecs update-service \
-            --cluster "$CLUSTER_NAME" \
-            --service "$PREFIX"-erp-web-service \
-            --force-new-deployment
-
-      - name: Update ECS Worker Service
-        run: |
-          aws ecs update-service \
-            --cluster "$CLUSTER_NAME" \
-            --service "$PREFIX"-erp-worker-service \
-            --force-new-deployment
-
-      - name: Update ECS Scheduler Service
-        run: |
-          aws ecs update-service \
-            --cluster "$CLUSTER_NAME" \
-            --service "$PREFIX"-erp-beat-service \
-            --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-api-service" --task-definition "${{ steps.register-tds.outputs.api_td }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-web-service" --task-definition "${{ steps.register-tds.outputs.web_td }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-worker-service" --task-definition "${{ steps.register-tds.outputs.worker_td }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-beat-service" --task-definition "${{ steps.register-tds.outputs.beat_td }}" --force-new-deployment
 
       - name: Wait Until All Services Run the New Version
+        id: wait-stable
         run: |
           aws ecs wait services-stable --cluster "$CLUSTER_NAME" --services \
             "$PREFIX-erp-api-service" "$PREFIX-erp-web-service" "$PREFIX-erp-worker-service" "$PREFIX-erp-beat-service"
+
+      - name: Rollback ECS Services on Failure
+        if: failure() && steps.wait-stable.outcome == 'failure'
+        run: |
+          echo "Deployment failed to stabilize; rolling back all services to previous task definitions..."
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-api-service" --task-definition "${{ steps.register-tds.outputs.prev_api }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-web-service" --task-definition "${{ steps.register-tds.outputs.prev_web }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-worker-service" --task-definition "${{ steps.register-tds.outputs.prev_worker }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-beat-service" --task-definition "${{ steps.register-tds.outputs.prev_beat }}" --force-new-deployment
 
       - name: Verify API Health Check via Load Balancer
         run: |

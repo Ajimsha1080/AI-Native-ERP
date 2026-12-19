@@ -392,6 +392,15 @@ resource "aws_ecs_service" "api" {
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
 
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
+
   network_configuration {
     subnets          = [aws_subnet.app_1.id, aws_subnet.app_2.id]
     security_groups  = [aws_security_group.app_sg.id]
@@ -435,6 +444,15 @@ resource "aws_ecs_service" "web" {
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
 
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
+
   network_configuration {
     subnets          = [aws_subnet.app_1.id, aws_subnet.app_2.id]
     security_groups  = [aws_security_group.app_sg.id]
@@ -477,6 +495,15 @@ resource "aws_ecs_service" "worker" {
   tags = {
     Name = "${var.environment}-erp-worker-service"
   }
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
 }
 
 # 4. Scheduler Service: the old task stops before the new one starts, so never two at a time
@@ -489,6 +516,15 @@ resource "aws_ecs_service" "beat" {
 
   deployment_minimum_healthy_percent = 0
   deployment_maximum_percent         = 100
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
 
   network_configuration {
     subnets          = [aws_subnet.app_1.id, aws_subnet.app_2.id]
