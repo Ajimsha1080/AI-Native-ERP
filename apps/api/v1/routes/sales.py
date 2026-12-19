@@ -257,18 +257,10 @@ async def send_invoice(invoice_id: UUID, current_user: Manager, db: TenantDB):
                 try:
                     from packages.config import get_settings
                     if get_settings().smtp_host:
-                        from apps.worker.tasks.notifications import _dispatch_smtp_sync
-                        pdf_bytes = build_invoice_pdf(invoice, customer.name)
-                        _dispatch_smtp_sync(
-                            recipient_email=customer.email,
-                            subject=f"Invoice {invoice.invoice_number}",
-                            html_content=f"<p>Please find attached invoice {invoice.invoice_number} for {invoice.currency} {invoice.total_amount}.</p>",
-                            text_content=f"Please find attached invoice {invoice.invoice_number} for {invoice.currency} {invoice.total_amount}.",
-                            attachment_name=f"invoice-{invoice.invoice_number}.pdf",
-                            attachment_bytes=pdf_bytes,
-                        )
+                        from apps.worker.tasks.notifications import send_invoice_email_task
+                        send_invoice_email_task.delay(str(current_user.org_id), str(invoice.id))
                 except Exception as exc:
-                    logger.warning("Invoice %s email delivery failed: %s", invoice.invoice_number, exc)
+                    logger.warning("Invoice %s email enqueue failed: %s", invoice.invoice_number, exc)
         return invoice
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))

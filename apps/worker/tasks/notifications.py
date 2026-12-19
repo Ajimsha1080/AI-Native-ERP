@@ -162,6 +162,83 @@ def send_invitation_email_task(
     )
 
 
+@async_task(bind=True, max_retries=3, name="notifications.send_invoice_email")
+async def send_invoice_email_task(self, organization_id: str, invoice_id: str) -> Dict[str, Any]:
+    """Send an invoice PDF by email via Celery with retries and duplicate-send protection."""
+    from uuid import UUID
+
+    from sqlalchemy import select
+
+    from apps.worker.runtime import tenant_session
+    from packages.database.models import AuditEvent, AuditEventType
+    from packages.erp.pdf import build_invoice_pdf
+    from packages.erp.repositories.sales_repo import SalesRepository
+
+    try:
+        org_id = UUID(organization_id)
+        inv_id = UUID(invoice_id)
+
+        async with tenant_session(org_id) as session:
+            repo = SalesRepository(session)
+            invoice = await repo.get_invoice(inv_id)
+            if not invoice or invoice.organization_id != org_id:
+                return {"status": "missing", "invoice_id": invoice_id}
+
+            # Idempotency guard: never send the same invoice email twice.
+            existing = (
+                await session.execute(
+                    select(AuditEvent.id).where(
+                        AuditEvent.organization_id == org_id,
+                        AuditEvent.event_name == f"Invoice Emailed: {invoice.invoice_number}",
+                        AuditEvent.result == "success",
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return {"status": "duplicate_skipped", "invoice_id": invoice_id}
+
+            if not invoice.customer_id:
+                return {"status": "no_customer", "invoice_id": invoice_id}
+            customer = await repo.get_customer(invoice.customer_id)
+            if not customer or not customer.email:
+                return {"status": "no_email", "invoice_id": invoice_id}
+
+            recipient = customer.email
+            inv_num = invoice.invoice_number
+            currency = invoice.currency
+            total = invoice.total_amount
+            pdf_bytes = build_invoice_pdf(invoice, customer.name)
+
+        sent = _dispatch_smtp_sync(
+            recipient_email=recipient,
+            subject=f"Invoice {inv_num}",
+            html_content=f"<p>Please find attached invoice {inv_num} for {currency} {total}.</p>",
+            text_content=f"Please find attached invoice {inv_num} for {currency} {total}.",
+            attachment_name=f"invoice-{inv_num}.pdf",
+            attachment_bytes=pdf_bytes,
+        )
+        if not sent:
+            raise RuntimeError(f"SMTP delivery failed for invoice {inv_num}")
+
+        async with tenant_session(org_id) as session:
+            session.add(
+                AuditEvent(
+                    organization_id=org_id,
+                    event_type=AuditEventType.ACTION_EXECUTE,
+                    event_name=f"Invoice Emailed: {inv_num}",
+                    description=f"Invoice {inv_num} PDF emailed to {recipient}.",
+                    result="success",
+                    meta_data={"invoice_id": str(inv_id), "recipient": recipient},
+                )
+            )
+            await session.commit()
+        return {"status": "sent", "invoice_id": invoice_id, "recipient": recipient}
+    except Exception as exc:
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc, countdown=2 ** self.request.retries)
+        return {"status": "failed", "invoice_id": invoice_id, "error": str(exc)}
+
+
 @async_task(bind=True, name="notifications.send_alerts")
 async def send_alerts_task(
     self,
