@@ -13,7 +13,6 @@ process counts on its own, which is looser but never switches the limit off.
 (`--proxy-headers --forwarded-allow-ips ...`, see Dockerfile).
 """
 
-import hashlib
 import logging
 import time
 from dataclasses import dataclass
@@ -80,10 +79,32 @@ class RateLimiter:
 
     @staticmethod
     def _caller(request: Request, per_session: bool) -> str:
+        client_ip = "ip:" + (request.client.host if request.client else "unknown")
+        if not per_session:
+            return client_ip
+
+        token = ""
         authorization = request.headers.get("Authorization", "")
-        if per_session and authorization.startswith("Bearer "):
-            return "s:" + hashlib.sha256(authorization[7:].encode()).hexdigest()[:32]
-        return "ip:" + (request.client.host if request.client else "unknown")
+        if authorization.startswith("Bearer "):
+            token = authorization[7:].strip()
+        elif request.cookies.get("access_token"):
+            token = request.cookies.get("access_token", "").strip()
+
+        if token:
+            try:
+                from packages.auth.tokens import decode_token
+
+                payload = decode_token(token)
+                user_id = getattr(payload, "sub", None) or (
+                    payload.get("sub") if isinstance(payload, dict) else None
+                )
+                if user_id:
+                    return f"u:{user_id}"
+            except Exception:
+                # Forged or expired tokens fall back to the caller IP and never get a fresh bucket.
+                return client_ip
+
+        return client_ip
 
     async def check(self, request: Request) -> Optional[RateLimitResult]:
         """Count this request. Returns None when no limit applies to it."""
