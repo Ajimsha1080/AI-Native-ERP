@@ -32,18 +32,16 @@ def get_url() -> str:
     """
     Prefer programmatically configured sqlalchemy.url, then DATABASE_URL from environment,
     falling back to alembic.ini value.
-    Normalizes asyncpg prefix to standard postgresql:// for synchronous engine.
+    Always uses the synchronous psycopg2 driver.
     """
     url = config.get_main_option("sqlalchemy.url")
     if not url or "localhost:5432/agentic_platform" in url:
         url = os.getenv("DATABASE_URL", url)
     if url:
-        if url.startswith("postgresql+asyncpg://"):
-            url = url.replace("postgresql+asyncpg://", "postgresql://")
-        elif url.startswith("postgres+asyncpg://"):
-            url = url.replace("postgres+asyncpg://", "postgresql://")
-        elif url.startswith("postgres://"):
-            url = url.replace("postgres://", "postgresql://")
+        # Name the driver: SQLAlchemy 2.1 would otherwise choose psycopg 3 for "postgresql://"
+        scheme, separator, rest = url.partition("://")
+        if separator and scheme.split("+")[0] in ("postgresql", "postgres"):
+            url = f"postgresql+psycopg2://{rest}"
     return url
 
 

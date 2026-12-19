@@ -1,4 +1,29 @@
-version: '3.8'
+# Local stack. `docker compose up` works without any configuration and uses development defaults.
+# For a server, put real values in .env: ENVIRONMENT=production, SECRET_KEY, ENCRYPTION_KEY,
+# POSTGRES_PASSWORD, APP_DB_PASSWORD, FRONTEND_URL, SMTP_*, STRIPE_*, and a model provider key.
+# The API refuses to start in production with the default secrets.
+
+x-backend-environment: &backend-environment
+  DATABASE_URL: postgresql+asyncpg://app_user:${APP_DB_PASSWORD:-app_pass}@postgres:5432/${POSTGRES_DB:-agentic_platform}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+  FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  EMAIL_FROM: ${EMAIL_FROM:-noreply@example.com}
+  STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_local_development_only}
+  STRIPE_PRICE_ID_PRO: ${STRIPE_PRICE_ID_PRO:-}
+  STRIPE_PRICE_ID_ENTERPRISE: ${STRIPE_PRICE_ID_ENTERPRISE:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+  CONNECTOR_PRIVATE_HOSTS: ${CONNECTOR_PRIVATE_HOSTS:-}
 
 services:
   postgres:
@@ -9,7 +34,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentic_password}
       POSTGRES_DB: ${POSTGRES_DB:-agentic_platform}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -23,7 +48,7 @@ services:
     image: redis:7-alpine
     container_name: erp_redis
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -38,9 +63,11 @@ services:
     container_name: erp_migrate
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-agentic_user}:${POSTGRES_PASSWORD:-agentic_password}@postgres:5432/${POSTGRES_DB:-agentic_platform}
-      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
       - SECRET_KEY=${SECRET_KEY:-change-me-in-production}
-      - PYTHONPATH=.
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      # Becomes the password of the restricted role that the API and the workers use
+      - APP_DB_PASSWORD=${APP_DB_PASSWORD:-app_pass}
     depends_on:
       postgres:
         condition: service_healthy
@@ -52,14 +79,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: erp_api
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://${APP_DB_USER:-app_user}:${APP_DB_PASSWORD:-app_pass}@postgres:5432/${POSTGRES_DB:-agentic_platform}
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
-      - ENVIRONMENT=${ENVIRONMENT:-production}
-      - SECRET_KEY=${SECRET_KEY:-change-me-in-production}
-      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY:-}
-      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
-      - PYTHONPATH=.
+    environment: *backend-environment
     ports:
       - "8000:8000"
     depends_on:
@@ -69,7 +89,6 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    command: uvicorn apps.api.main:app --host 0.0.0.0 --port 8000
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 10s
@@ -82,13 +101,7 @@ services:
       context: .
       dockerfile: apps/worker/Dockerfile
     container_name: erp_worker
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://${APP_DB_USER:-app_user}:${APP_DB_PASSWORD:-app_pass}@postgres:5432/${POSTGRES_DB:-agentic_platform}
-      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
-      - CELERY_BROKER_URL=${REDIS_URL:-redis://redis:6379/0}
-      - ENVIRONMENT=${ENVIRONMENT:-production}
-      - SECRET_KEY=${SECRET_KEY:-change-me-in-production}
-      - PYTHONPATH=.
+    environment: *backend-environment
     depends_on:
       postgres:
         condition: service_healthy
@@ -104,21 +117,37 @@ services:
       retries: 3
     restart: always
 
+  # Starts the scheduled tasks. Exactly one instance, or they run twice.
+  beat:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    container_name: erp_beat
+    environment: *backend-environment
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: celery -A apps.worker.celery beat --loglevel=info
+    healthcheck:
+      disable: true
+    restart: always
+
   web:
     build:
       context: apps/web
       dockerfile: Dockerfile
     container_name: erp_web
     environment:
-      - NEXT_PUBLIC_API_URL=http://api:8000
-      - NODE_ENV=${NODE_ENV:-development}
+      - INTERNAL_API_URL=http://api:8000
     ports:
       - "3000:3000"
     depends_on:
       api:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/"]
+      test: ["CMD", "curl", "-f", "http://localhost:3000/login"]
       interval: 15s
       timeout: 5s
       retries: 3

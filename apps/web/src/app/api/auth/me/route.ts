@@ -1,6 +1,6 @@
+import { randomBytes } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-
-const API_BASE = process.env.INTERNAL_API_URL || process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8010";
+import { API_BASE, backendHeaders } from "@/lib/backend";
 
 export async function GET(req: NextRequest) {
   const accessToken = req.cookies.get("access_token")?.value;
@@ -15,9 +15,7 @@ export async function GET(req: NextRequest) {
   try {
     const res = await fetch(`${API_BASE}/api/v1/auth/me`, {
       method: "GET",
-      headers: {
-        "Authorization": `Bearer ${accessToken}`,
-      },
+      headers: backendHeaders(req, { Authorization: `Bearer ${accessToken}` }),
     });
 
     if (!res.ok) {
@@ -28,11 +26,20 @@ export async function GET(req: NextRequest) {
     }
 
     const userData = await res.json();
-    return NextResponse.json({
+    const response = NextResponse.json({
       authenticated: true,
       user: userData,
-      token: accessToken,
     });
+    if (!req.cookies.get("csrf_token")?.value) {
+      response.cookies.set("csrf_token", randomBytes(32).toString("hex"), {
+        httpOnly: false,
+        secure: req.nextUrl.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https",
+        sameSite: "lax",
+        maxAge: 7 * 24 * 60 * 60,
+        path: "/",
+      });
+    }
+    return response;
   } catch (err: any) {
     return NextResponse.json(
       { authenticated: false, user: null, error: err.message || "Failed to fetch user session" },

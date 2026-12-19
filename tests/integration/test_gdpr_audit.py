@@ -7,7 +7,9 @@ import uuid
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select
 
+from tests.conftest import member_token
 from apps.api.main import app
+from packages.database.tenant_context import set_tenant_context
 from packages.auth.tokens import create_access_token
 from packages.database.core import async_session_scope
 from packages.database.models.user import User, OrganizationMember, UserStatus
@@ -22,6 +24,7 @@ async def test_gdpr_export_and_account_deletion_flow():
     owner_id = uuid.uuid4()
 
     async with async_session_scope() as session:
+        await set_tenant_context(session, org_id)
         # Create organization
         org = Organization(
             id=org_id,
@@ -66,10 +69,10 @@ async def test_gdpr_export_and_account_deletion_flow():
         session.add(OrganizationMember(organization_id=org_id, user_id=user_id, role="viewer"))
         await session.commit()
 
-    user_token = create_access_token(
+    user_token = await member_token(
         user_id=user_id, org_id=org_id, role="viewer", email=user.email
     )
-    owner_token = create_access_token(
+    owner_token = await member_token(
         user_id=owner_id, org_id=org_id, role="owner", email=owner.email
     )
 
@@ -94,7 +97,7 @@ async def test_gdpr_export_and_account_deletion_flow():
         )
         assert res_org_export.status_code == 200
         org_data = res_org_export.json()
-        assert org_data["organization"]["id"] == str(org_id)
+        assert org_data["data"]["organizations"][0]["id"] == str(org_id)
 
         # 3. Test DELETE /api/v1/users/me (GDPR Right to be Forgotten)
         res_del_me = await client.delete(
@@ -106,12 +109,13 @@ async def test_gdpr_export_and_account_deletion_flow():
 
         # Verify DB state of anonymized user
         async with async_session_scope() as session:
+            await set_tenant_context(session, org_id)
             check_res = await session.execute(select(User).where(User.id == user_id))
             updated_user = check_res.scalar_one()
             assert updated_user.is_active is False
             assert updated_user.first_name == "Anonymized"
             assert "deleted.local" in updated_user.email
-            assert updated_user.password_hash == "DELETED"
+            assert updated_user.password_hash is None
 
             # Check that an audit log record was created
             audit_res = await session.execute(

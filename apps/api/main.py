@@ -9,7 +9,9 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from sqlalchemy.exc import IntegrityError
 from starlette.middleware.base import BaseHTTPMiddleware
+import hmac
 import time
 import logging
 import asyncio
@@ -17,6 +19,7 @@ import asyncio
 from packages.config import get_settings
 from packages.database import assert_rls_policies_active
 from packages.database.core import is_sqlite
+from packages.erp.validation import ErpValidationError
 from packages.security import SecurityMiddleware
 
 # Configure logging
@@ -49,10 +52,14 @@ async def lifespan(app: FastAPI):
         redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
         # Quick non-blocking ping
         await asyncio.wait_for(redis_client.ping(), timeout=1.0)
-        logger.info(f"Redis cache connected at {settings.redis_url}")
+        logger.info("Redis cache connected")
     except Exception as e:
         logger.info(f"Redis connection skipped ({e}). Using in-memory fallback cache.")
         redis_client = None
+
+    # Loading the AI libraries takes seconds. Do it now, not during the first request, where
+    # it would block every other request of this process.
+    import packages.agents.graph.graph  # noqa: F401
 
     # 3. Initialize & Validate Embedding Configuration and Vector Store
     try:
@@ -69,11 +76,11 @@ async def lifespan(app: FastAPI):
                 f"!= vector_store={vector_store.dimension}"
             )
         logger.info(
-            f"PostgreSQL pgvector & embedding engine validated: "
+            f"Embedding configuration validated: "
             f"model='{settings.embedding_model}', dimension={settings.embedding_dimension}"
         )
     except Exception as e:
-        logger.error(f"Embedding/pgvector startup validation failed: {e}")
+        logger.error(f"Embedding startup validation failed: {e}")
         raise
 
     # 4. Initialize AI Guardrails & Agent Core
@@ -87,6 +94,13 @@ async def lifespan(app: FastAPI):
     from packages.billing.stripe_client import validate_stripe_configuration
     validate_stripe_configuration()
     logger.info("Stripe billing configuration verified")
+    if settings.is_production:
+        if "localhost" in settings.frontend_url:
+            raise RuntimeError(
+                "FATAL CONFIGURATION: 'frontend_url' must be the public address of the web app. Links in emails use it."
+            )
+        if not settings.smtp_host:
+            logger.error("SMTP_HOST is not set: new users cannot verify their address, and nobody can reset a password")
 
     # 6. Initialize Sentry APM (if configured)
     if settings.sentry_dsn:
@@ -145,9 +159,9 @@ app = FastAPI(
     description="Enterprise-grade AI-Native Business Operating Platform",
     version=settings.app_version,
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_url="/openapi.json",
+    docs_url=None if settings.is_production else "/docs",
+    redoc_url=None if settings.is_production else "/redoc",
+    openapi_url=None if settings.is_production else "/openapi.json",
     root_path=settings.root_path,
 )
 
@@ -235,8 +249,14 @@ app.add_middleware(RequestTimingMiddleware)
 
 # Prometheus Metrics endpoint
 @app.get("/metrics")
-async def metrics_endpoint():
-    """Prometheus exposition metrics endpoint for system observability."""
+async def metrics_endpoint(request: Request):
+    """Prometheus metrics. Requires METRICS_TOKEN when it is set, and always in production."""
+    if settings.metrics_token:
+        supplied = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(supplied.encode(), f"Bearer {settings.metrics_token}".encode()):
+            return JSONResponse(status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": "Unauthorized"})
+    elif settings.is_production:
+        return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": "Not Found"})
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
@@ -263,7 +283,8 @@ async def readiness_check():
         async with async_session_scope() as session:
             await session.execute(text("SELECT 1"))
     except Exception as e:
-        db_status = f"unhealthy: {e}"
+        logger.error("Readiness check failed: %s", e)
+        db_status = "unhealthy"
 
     is_ready = "unhealthy" not in db_status
     status_code = status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE
@@ -287,11 +308,28 @@ async def root():
         "message": "Welcome to Agentic Business Operating Platform",
         "version": settings.app_version,
         "environment": settings.environment,
-        "docs": "/api/docs",
     }
 
 
 # Exception handlers
+@app.exception_handler(ErpValidationError)
+async def erp_validation_handler(request: Request, exc: ErpValidationError):
+    """A business rule was broken by the request."""
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+@app.exception_handler(IntegrityError)
+async def integrity_error_handler(request: Request, exc: IntegrityError):
+    """Duplicate or still-referenced record. The database message may name internals, so log it only."""
+    if getattr(exc.orig, "sqlstate", None) not in ("23505", "23503"):  # unique, foreign key
+        return await global_exception_handler(request, exc)
+    logger.warning("Integrity error on %s %s: %s", request.method, request.url.path, exc.orig)
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={"detail": "This conflicts with an existing record."},
+    )
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """Global exception handler."""
@@ -340,13 +378,14 @@ app.include_router(tts.router, prefix="/api/v1")
 
 from fastapi.responses import RedirectResponse
 
-@app.get("/api/docs", include_in_schema=False)
-async def api_docs_redirect():
-    return RedirectResponse(url="/docs")
+if not settings.is_production:
+    @app.get("/api/docs", include_in_schema=False)
+    async def api_docs_redirect():
+        return RedirectResponse(url="/docs")
 
-@app.get("/api/openapi.json", include_in_schema=False)
-async def api_openapi_redirect():
-    return RedirectResponse(url="/openapi.json")
+    @app.get("/api/openapi.json", include_in_schema=False)
+    async def api_openapi_redirect():
+        return RedirectResponse(url="/openapi.json")
 
 if __name__ == "__main__":
     import os

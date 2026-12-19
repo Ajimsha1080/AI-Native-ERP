@@ -20,7 +20,7 @@
 ### 2. 🧠 Enterprise 10-Stage RAG Pipeline & Anti-Hallucination Guardrails
 - **1. Intent & Query Understanding**: Identifies domain (`inventory`, `procurement`, `sales`, `finance`, `legal`) and question type (`knowledge`, `transactional`, `calculation`, `comparison`, `policy_check`, `ambiguous`). Extracts entities (SKUs, PO numbers, currency amounts, dates).
 - **2. Conditional Query Rewriting**: Expands domain acronyms (PO, SO, AP, AR, COGS, BOM, etc.) and resolves multi-turn conversational coreferences without altering constraints or IDs.
-- **3. Permission-Aware Hybrid Retrieval**: Dual-channel retrieval combining dense vector similarity via PostgreSQL pgvector with sparse lexical search via Okapi BM25. Strict `tenant_id` and department scope filtering is enforced before documents reach the context window.
+- **3. Permission-Aware Hybrid Retrieval**: Dual-channel retrieval combining dense vector similarity (embeddings stored as JSON in PostgreSQL and searched in memory) with sparse lexical search via Okapi BM25. Strict `tenant_id` and department scope filtering is enforced before documents reach the context window.
   - **Dense Embedding Engine**: Configured with real semantic embeddings (`text-embedding-3-small`, 1536 dimensions) with zero SHA-256/MD5 hash fallbacks.
   - **Startup Dimension Validation**: System validates embedding dimensions at startup to prevent vector dimension mismatches.
   - **Exponential Backoff & Loud Failure**: Embedding calls retry with exponential backoff on transient provider errors; on fatal failures, the document is marked as `failed` with recorded error telemetry for automated re-indexing.
@@ -45,7 +45,7 @@
 
 
 ### 4. 📊 Evaluation & Production Benchmarks (RAG & Multi-Agent)
-- **Retrieval Recall@5**: Hybrid Search (pgvector dense + BM25 sparse) + Cross-Encoder Reranking achieved **91.5% Recall@5**, outperforming naive vector search (**72.0%**) by **+19.5%** on alphanumeric SKU, PO, and invoice entity retrieval.
+- **Retrieval Evaluation**: Hybrid Search (in-memory dense vector search + BM25 sparse search) + Cross-Encoder Reranking. Benchmark metrics are pending evaluation on a customer-provided question and document set.
 - **Answer Grounding & Accuracy**: **92.0% grounded accuracy** across a 50-question enterprise evaluation benchmark (46/50 answered with verified inline citations; 4 cleanly triggered controlled abstention on insufficient context without hallucinating).
 - **Latency Benchmarks**:
   - Deterministic Calculation Route: **< 15 ms**
@@ -118,7 +118,7 @@
 │   │   └── models/            # All ORM models (users, orgs, audit, billing, ERP)
 │   ├── erp/                   # Domain services and repositories enforcing business rules
 │   ├── observability/         # LangSmith agent tracing, structured JSON logging
-│   ├── rag/                   # 10-Stage RAG Pipeline, PGVectorStore, BM25, RRF, Cross-Encoder
+│   ├── rag/                   # RAG Pipeline, In-Memory Vector Store, BM25, RRF, Cross-Encoder
 │   └── security/              # Security middleware, audit logging service, zero-trust guardrails
 │
 ├── infra/
@@ -210,6 +210,18 @@ pytest
 | **TOTAL** | **Comprehensive Full-Stack Integration Suite** | ✅ **113/113 PASSED (100%)** |
 
 
+
+---
+
+## Required Production Settings
+
+In production (`ENVIRONMENT=production`), the application requires:
+- `DATABASE_URL` and `APP_DB_PASSWORD`: Restricted PostgreSQL `app_user` connection (`NOBYPASSRLS`) so Row-Level Security is enforced.
+- `MIGRATION_DATABASE_URL`: Database owner connection used only by Alembic migrations (`alembic upgrade head`).
+- `SECRET_KEY`: Strong random signing key for JWTs.
+- `ENCRYPTION_KEY`: Fernet key used to encrypt integration credentials and MFA secrets at rest.
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `EMAIL_FROM`: Required for email verification, invitations, password resets, and invoice delivery.
+- `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID_PRO`, `STRIPE_PRICE_ID_ENTERPRISE`: Required for subscription billing and webhooks.
 
 ---
 

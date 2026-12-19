@@ -1,7 +1,7 @@
 from typing import List, Optional
 from sqlalchemy import (
     Float,
-    Column, String, Text, Integer, Boolean, JSON, DateTime,
+    Column, String, Text, Integer, Boolean, JSON, Date, DateTime, Numeric,
     ForeignKey, Index, UniqueConstraint, CheckConstraint
 )
 from datetime import datetime
@@ -57,6 +57,12 @@ class Organization(TenantIDMixin, Base):
     two_factor_enabled = Column(Boolean, default=False)
     require_approval_for_agents = Column(Boolean, default=False)
     require_approval_for_actions = Column(Boolean, default=False)
+
+    # Accounting
+    books_closed_through = Column(Date, nullable=True)
+    # People need a second person for payments, stock changes, orders and journal entries above
+    # this amount. Empty: no such rule. Proposals of AI agents always need approval.
+    direct_approval_limit = Column(Numeric(15, 2), nullable=True)
 
     # Relationships
     workspaces = relationship("Workspace", back_populates="organization", cascade="all, delete-orphan", foreign_keys="Workspace.organization_id")

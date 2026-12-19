@@ -12,6 +12,10 @@ from packages.config import get_settings
 settings = get_settings()
 
 
+class DecryptionError(RuntimeError):
+    """Stored data was encrypted with another key."""
+
+
 def get_encryption_suite() -> Fernet:
     """Derive a deterministic 32-byte URL-safe base64 key for AES-256 Fernet authenticated encryption."""
     raw_key = os.getenv("ENCRYPTION_KEY") or getattr(settings, "encryption_key", None) or settings.secret_key
@@ -41,10 +45,13 @@ def decrypt_credential(ciphertext: Optional[str]) -> Optional[str]:
     raw_cipher = ciphertext[4:]
     suite = get_encryption_suite()
     try:
-        decrypted_bytes = suite.decrypt(raw_cipher.encode("utf-8"))
-        return decrypted_bytes.decode("utf-8")
-    except (InvalidToken, Exception):
-        return ciphertext
+        return suite.decrypt(raw_cipher.encode("utf-8")).decode("utf-8")
+    except InvalidToken:
+        # Returning the ciphertext would send it to the provider as if it were the password
+        raise DecryptionError(
+            "A stored credential cannot be decrypted. ENCRYPTION_KEY (or SECRET_KEY, when "
+            "ENCRYPTION_KEY is not set) is not the key it was encrypted with."
+        ) from None
 
 
 class EncryptedString(TypeDecorator):

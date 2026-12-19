@@ -1,304 +1,199 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
-import Link from "next/link";
-import { apiClient } from "../../lib/api-client";
-import { useAuth } from "../../lib/auth-context";
-import { Pagination } from "../../components/Pagination";
-import { EmptyState } from "../../components/EmptyState";
-import { ErrorState } from "../../components/ErrorState";
-import { RoleBadge } from "../../components/RoleBadge";
+import { useState } from "react";
+import { Button, Kpis, Labeled, Loaded, Modal, Notice, Page, Panel, Table, formStyle, inputStyle, useAction, useLoad } from "@/components/ui";
+import { Latest, formValues, money, quantity, type Product, type Warehouse } from "@/components/erp";
+import { apiClient } from "@/lib/api-client";
+import { useAuth } from "@/lib/auth-context";
 
-interface ProductItem {
-  sku: string;
-  name: string;
-  stock: number;
-  velocity: string;
-  status: string;
-  unit_price?: string;
-  category?: string;
+interface Level {
+  id: string;
+  product_id: string;
+  warehouse_id: string;
+  quantity_on_hand: string;
+  reorder_point: string | null;
 }
 
-interface InventoryDashboardData {
-  insight?: { title: string; description: string };
-  kpis?: Array<{ label: string; value: string; delta: string; trend: string }>;
-  products?: ProductItem[];
-}
+type Form =
+  | { kind: "product" }
+  | { kind: "edit_product"; product: Product }
+  | { kind: "warehouse" }
+  | { kind: "adjust"; product: Product }
+  | { kind: "transfer"; product: Product };
 
 export default function InventoryPage() {
-  const { user, canPerform } = useAuth();
-  const [data, setData] = useState<InventoryDashboardData | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { canPerform } = useAuth();
+  const canEdit = canPerform(["owner", "admin", "manager"]);
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(5);
+  const productsUrl = `/api/v1/inventory/products?page=${page}&page_size=25${search.trim() ? `&search=${encodeURIComponent(search.trim())}` : ""}`;
+  const products = useLoad<Product[]>(productsUrl);
+  const warehouses = useLoad<Warehouse[]>("/api/v1/inventory/warehouses");
+  const levels = useLoad<Level[]>("/api/v1/inventory/stock/levels");
+  const { busy, notice, run } = useAction();
+  const [form, setForm] = useState<Form | null>(null);
 
-  const canManageInventory = canPerform(["owner", "admin", "manager"]);
+  const save = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!form) return;
+    const values = formValues(e.currentTarget);
+    let ok = false;
+    if (form.kind === "edit_product") {
+      ok = await run(() => apiClient.patch(`/api/v1/inventory/products/${form.product.id}`, values), "The product was updated.");
+    } else if (form.kind === "transfer") {
+      ok = await run(() => apiClient.post("/api/v1/inventory/stock/transfer", { ...values, product_id: form.product.id }), "The stock was transferred.");
+    } else {
+      const [path, body, text] =
+        form.kind === "adjust"
+          ? ["stock/adjust", { ...values, product_id: form.product.id, movement_type: "adjustment" }, "The stock was adjusted."]
+          : form.kind === "product"
+            ? ["products", values, "The product was created."]
+            : ["warehouses", values, "The warehouse was created."];
+      ok = await run(() => apiClient.post(`/api/v1/inventory/${path}`, body), text);
+    }
+    if (ok) {
+      setForm(null);
+      products.reload();
+      warehouses.reload();
+      levels.reload();
+    }
+  };
 
-  const fetchData = useCallback(() => {
-    setIsLoading(true);
-    setError(null);
-    apiClient
-      .get("/api/v1/dashboard/inventory")
-      .then((res) => {
-        setData(res);
-        setIsLoading(false);
-      })
-      .catch((err) => {
-        setError(err.message || "Failed to load inventory data");
-        setIsLoading(false);
-      });
-  }, []);
+  const archiveProduct = async (p: Product) => {
+    if (!window.confirm(`Archive product ${p.sku}?`)) return;
+    if (await run(() => apiClient.post(`/api/v1/inventory/products/${p.id}/archive`), "The product was archived.")) {
+      products.reload();
+    }
+  };
 
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
-
-  // Filter products by search and status
-  const filteredProducts = useMemo(() => {
-    const list = data?.products || [];
-    return list.filter((p) => {
-      const matchSearch =
-        p.name.toLowerCase().includes(search.toLowerCase()) ||
-        p.sku.toLowerCase().includes(search.toLowerCase());
-      const matchStatus =
-        statusFilter === "all" || p.status.toLowerCase().includes(statusFilter.toLowerCase());
-      return matchSearch && matchStatus;
-    });
-  }, [data, search, statusFilter]);
-
-  // Paginated items
-  const paginatedProducts = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredProducts.slice(start, start + pageSize);
-  }, [filteredProducts, page, pageSize]);
+  const stockOf = (product: Product) => (levels.data || []).filter((l) => l.product_id === product.id);
+  const isLow = (l: Level) => l.reorder_point !== null && Number(l.quantity_on_hand) <= Number(l.reorder_point);
 
   return (
-    <main className="main">
-      {/* Topbar with search & user role */}
-      <div className="topbar">
-        <div className="flex items-center gap-3">
-          <div className="breadcrumb">Inventory</div>
-          <RoleBadge />
-        </div>
-        <div className="search-bar">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-          </svg>
-          <input
-            type="text"
-            placeholder="Search products, SKUs..."
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
+    <Page title="Inventory" subtitle="Products and stock by warehouse" actions={canEdit && (
+      <>
+        <Button onClick={() => setForm({ kind: "warehouse" })}>New warehouse</Button>
+        <Button primary onClick={() => setForm({ kind: "product" })}>New product</Button>
+      </>
+    )}>
+      <Notice notice={notice} />
+      <Loaded state={products}>
+        {(list) => (
+          <Loaded state={levels}>
+            {(stock) => {
+              return (
+                <>
+                  <Kpis items={[
+                    { label: "Products", value: list.length >= 100 ? "100+" : list.length },
+                    { label: "Warehouses", value: warehouses.data?.length ?? "—" },
+                    { label: "At or below reorder point", value: stock.filter(isLow).length, delta: "Product and warehouse pairs", trend: stock.some(isLow) ? "down" : "flat" },
+                  ]} />
+                  <Panel title="Products" actions={<input aria-label="Search products" placeholder="Search..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} style={{ ...inputStyle, width: "240px" }} />}>
+                    <Table
+                      empty={list.length ? "No product matches your search." : "No products yet."}
+                      head={["SKU", "Name", "Sales price", "Cost", "On hand", "By warehouse", ...(canEdit ? ["Actions"] : [])]}
+                      rows={list.map((p) => ({
+                        key: p.id,
+                        cells: [
+                          <span key="k" className="mono">{p.sku}{p.is_active === 0 ? " (archived)" : ""}</span>,
+                          p.name,
+                          money(p.unit_price, p.currency || "USD"),
+                          money(p.cost_price, p.currency || "USD"),
+                          `${quantity(stockOf(p).reduce((sum, l) => sum + Number(l.quantity_on_hand), 0))} ${p.unit_of_measure}`,
+                          <div key="w" className="text-xs">{stockOf(p).map((l) => (
+                            <div key={l.id}>{warehouses.data?.find((w) => w.id === l.warehouse_id)?.name || "Warehouse"}: {quantity(l.quantity_on_hand)}{isLow(l) && <span style={{ color: "var(--danger)" }}> · reorder</span>}</div>
+                          ))}</div>,
+                          ...(canEdit ? [
+                            <div key="a" style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                              <Button small disabled={busy || !warehouses.data?.length} title={warehouses.data?.length ? undefined : "Create a warehouse first"} onClick={() => setForm({ kind: "adjust", product: p })}>Adjust stock</Button>
+                              {(warehouses.data?.length ?? 0) >= 2 && <Button small disabled={busy} onClick={() => setForm({ kind: "transfer", product: p })}>Transfer</Button>}
+                              <Button small disabled={busy} onClick={() => setForm({ kind: "edit_product", product: p })}>Edit</Button>
+                              {p.is_active !== 0 && <Button small danger disabled={busy} onClick={() => archiveProduct(p)}>Archive</Button>}
+                            </div>,
+                          ] : []),
+                        ],
+                      }))}
+                    />
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "8px" }}>
+                      <Latest count={list.length} />
+                      <div style={{ display: "flex", gap: "6px" }}>
+                        <Button small disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</Button>
+                        <span className="text-xs" style={{ alignSelf: "center" }}>Page {page}</span>
+                        <Button small disabled={list.length < 25} onClick={() => setPage((p) => p + 1)}>Next</Button>
+                      </div>
+                    </div>
+                  </Panel>
+                </>
+              );
             }}
-          />
-                  </div>
-      </div>
-
-      <div className="content">
-        {/* Header with Role-Aware Actions */}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-          <div>
-            <h1 className="display" style={{ fontSize: "24px" }}>Inventory Overview</h1>
-            <p className="text-sm text-dim">Real-time stock valuation, inventory health, and reorder levels</p>
-          </div>
-          <div className="flex items-center gap-2">
-            {canManageInventory && (
-              <Link
-                href="/inventory"
-                onClick={(e) => {
-                  e.preventDefault();
-                  alert("Stock reorder recommendations queued to AI Agent.");
-                }}
-                className="btn btn-secondary"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
-                Restock Orders
-              </Link>
-            )}
-            <Link href="/?context=Inventory" className="btn btn-primary" style={{ background: "var(--ai-core)" }}>
-              Ask Inventory Agent
-            </Link>
-          </div>
-        </div>
-
-        {/* Loading State */}
-        {isLoading && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
-            <div className="skeleton" style={{ height: "64px", borderRadius: "8px" }} />
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: "16px" }}>
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-            </div>
-            <div className="skeleton" style={{ height: "320px", borderRadius: "8px" }} />
-          </div>
+          </Loaded>
         )}
-
-        {/* Error State */}
-        {!isLoading && error && (
-          <ErrorState
-            title="Unable to load inventory records"
-            message={error}
-            onRetry={fetchData}
-          />
-        )}
-
-        {/* Loaded Content */}
-        {!isLoading && !error && data && (
-          <>
-            {/* AI Insight Card */}
-            {data.insight && (
-              <div className="ai-insight" style={{ marginBottom: "24px" }}>
-                <div className="ai-icon">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83" />
-                  </svg>
-                </div>
-                <div>
-                  <h4 className="font-semibold text-sm mb-1" style={{ color: "var(--ai-core)" }}>
-                    {data.insight.title || "Inventory Stream Active"}
-                  </h4>
-                  <p className="text-sm text-dim">
-                    {data.insight.description || "SKU inventory monitoring active."}{" "}
-                    <Link href="/?context=Inventory" style={{ color: "var(--ai-core)", textDecoration: "underline" }}>
-                      Generate Purchase Recommendations
-                    </Link>
-                  </p>
-                </div>
-              </div>
+      </Loaded>
+      {form && (
+        <Modal
+          title={
+            form.kind === "adjust"
+              ? `Adjust stock of ${form.product.name}`
+              : form.kind === "transfer"
+                ? `Transfer stock of ${form.product.name}`
+                : form.kind === "edit_product"
+                  ? `Edit ${form.product.name}`
+                  : form.kind === "product"
+                    ? "New product"
+                    : "New warehouse"
+          }
+          onClose={() => setForm(null)}
+        >
+          <form onSubmit={save} style={formStyle}>
+            {form.kind === "product" && (
+              <>
+                <Labeled label="SKU"><input name="sku" required maxLength={100} style={inputStyle} /></Labeled>
+                <Labeled label="Name"><input name="name" required maxLength={255} style={inputStyle} /></Labeled>
+                <Labeled label="Currency"><input name="currency" required pattern="[A-Z]{3}" defaultValue="USD" style={inputStyle} /></Labeled>
+                <Labeled label="Sales price"><input name="unit_price" type="number" min="0" step="any" required style={inputStyle} /></Labeled>
+                <Labeled label="Cost"><input name="cost_price" type="number" min="0" step="any" required style={inputStyle} /></Labeled>
+                <Labeled label="Unit"><input name="unit_of_measure" defaultValue="unit" maxLength={50} style={inputStyle} /></Labeled>
+                <Labeled label="Category (optional)"><input name="category" maxLength={100} style={inputStyle} /></Labeled>
+              </>
             )}
-
-            {/* KPI Cards */}
-            <div className="kpi-grid" style={{ marginBottom: "32px" }}>
-              {(data.kpis || []).map((kpi, i) => (
-                <div key={i} className="kpi-card">
-                  <div className="kpi-label">{kpi.label}</div>
-                  <div className="kpi-val">{kpi.value}</div>
-                  <div className={`kpi-delta ${kpi.trend}`}>{kpi.delta}</div>
-                </div>
-              ))}
-            </div>
-
-            {/* Filter Toolbar */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
-              <div style={{ display: "flex", gap: "8px" }}>
-                {["all", "healthy", "risk", "critical"].map((st) => (
-                  <button
-                    key={st}
-                    onClick={() => {
-                      setStatusFilter(st);
-                      setPage(1);
-                    }}
-                    style={{
-                      padding: "6px 12px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      fontWeight: 500,
-                      border: "1px solid " + (statusFilter === st ? "var(--accent)" : "var(--border)"),
-                      background: statusFilter === st ? "var(--accent)" : "var(--surface)",
-                      color: statusFilter === st ? "#ffffff" : "var(--text)",
-                      cursor: "pointer",
-                      textTransform: "capitalize",
-                    }}
-                  >
-                    {st}
-                  </button>
-                ))}
-              </div>
-              <span className="text-xs text-dim">
-                {filteredProducts.length} items found
-              </span>
-            </div>
-
-            {/* Empty State vs Products Table */}
-            {filteredProducts.length === 0 ? (
-              <EmptyState
-                title="No inventory products found"
-                description={
-                  search || statusFilter !== "all"
-                    ? "No products matched your search or status filter. Try clearing filters."
-                    : "Your inventory catalog is currently empty. Add your first product or sync with ERP connectors."
-                }
-                actionLabel={search || statusFilter !== "all" ? "Clear Filters" : "Sync Inventory"}
-                onAction={() => {
-                  setSearch("");
-                  setStatusFilter("all");
-                }}
-                canPerformAction={true}
-              />
-            ) : (
-              <div className="table-wrapper">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>SKU</th>
-                      <th>Product Name</th>
-                      <th>Stock Units</th>
-                      <th>Sales Velocity</th>
-                      <th>Status</th>
-                      {canManageInventory && <th style={{ textAlign: "right" }}>Actions</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {paginatedProducts.map((p, i) => (
-                      <tr key={i}>
-                        <td className="mono" style={{ fontWeight: 600 }}>{p.sku}</td>
-                        <td className="font-medium">{p.name}</td>
-                        <td>{p.stock}</td>
-                        <td>{p.velocity}</td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              p.status.toLowerCase().includes("risk") || p.status.toLowerCase().includes("critical")
-                                ? "error"
-                                : p.status.toLowerCase() === "healthy"
-                                ? "active"
-                                : "warning"
-                            }`}
-                          >
-                            {p.status}
-                          </span>
-                        </td>
-                        {canManageInventory && (
-                          <td style={{ textAlign: "right" }}>
-                            <button
-                              className="btn btn-secondary"
-                              style={{ padding: "4px 8px", fontSize: "11px" }}
-                              onClick={() => alert(`Adjust stock for ${p.sku}`)}
-                            >
-                              Adjust
-                            </button>
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                {/* Pagination Controls */}
-                <Pagination
-                  currentPage={page}
-                  totalItems={filteredProducts.length}
-                  pageSize={pageSize}
-                  onPageChange={setPage}
-                  onPageSizeChange={(newSize) => {
-                    setPageSize(newSize);
-                    setPage(1);
-                  }}
-                />
-              </div>
+            {form.kind === "edit_product" && (
+              <>
+                <Labeled label="SKU"><input name="sku" required maxLength={100} defaultValue={form.product.sku} style={inputStyle} /></Labeled>
+                <Labeled label="Name"><input name="name" required maxLength={255} defaultValue={form.product.name} style={inputStyle} /></Labeled>
+                <Labeled label="Currency"><input name="currency" required pattern="[A-Z]{3}" defaultValue={form.product.currency || "USD"} style={inputStyle} /></Labeled>
+                <Labeled label="Sales price"><input name="unit_price" type="number" min="0" step="any" required defaultValue={form.product.unit_price} style={inputStyle} /></Labeled>
+                <Labeled label="Cost"><input name="cost_price" type="number" min="0" step="any" required defaultValue={form.product.cost_price} style={inputStyle} /></Labeled>
+                <Labeled label="Unit"><input name="unit_of_measure" defaultValue={form.product.unit_of_measure} maxLength={50} style={inputStyle} /></Labeled>
+                <Labeled label="Category (optional)"><input name="category" defaultValue={form.product.category || ""} maxLength={100} style={inputStyle} /></Labeled>
+              </>
             )}
-          </>
-        )}
-      </div>
-    </main>
+            {form.kind === "transfer" && (
+              <>
+                <Labeled label="From warehouse"><select name="from_warehouse_id" required style={inputStyle}>{warehouses.data?.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select></Labeled>
+                <Labeled label="To warehouse"><select name="to_warehouse_id" required style={inputStyle}>{warehouses.data?.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select></Labeled>
+                <Labeled label="Quantity"><input name="quantity" type="number" min="0.0001" step="any" required style={inputStyle} /></Labeled>
+                <Labeled label="Notes (optional)"><input name="notes" style={inputStyle} /></Labeled>
+              </>
+            )}
+            {form.kind === "warehouse" && (
+              <>
+                <Labeled label="Name"><input name="name" required maxLength={255} style={inputStyle} /></Labeled>
+                <Labeled label="Code"><input name="code" required maxLength={50} style={inputStyle} /></Labeled>
+                <Labeled label="Location (optional)"><input name="location" style={inputStyle} /></Labeled>
+              </>
+            )}
+            {form.kind === "adjust" && (
+              <>
+                <Labeled label="Warehouse"><select name="warehouse_id" required style={inputStyle}>{warehouses.data?.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select></Labeled>
+                <Labeled label="Change" hint="Positive adds stock, negative removes it. The value is booked in the ledger at cost."><input name="delta" type="number" step="any" required style={inputStyle} /></Labeled>
+                <Labeled label="Reason"><input name="notes" required style={inputStyle} /></Labeled>
+              </>
+            )}
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Save</Button>
+          </form>
+        </Modal>
+      )}
+    </Page>
   );
 }

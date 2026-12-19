@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 import io
 import os
 import re
+import zipfile
 import base64
 import logging
 from PIL import Image
@@ -25,6 +26,16 @@ import numpy as np
 from packages.config.settings import settings
 
 logger = logging.getLogger("rag.document_parser")
+
+# Results of ocr_image() that describe the picture instead of holding its text
+OCR_WITHOUT_TEXT = {"failed", "opencv_contour_analyzer", "basic_metadata"}
+MAX_UNPACKED_OFFICE_SIZE = 200 * 1024 * 1024
+MAX_OCR_PAGES = 100
+
+
+class UnsupportedDocumentError(ValueError):
+    """The file is damaged, or is not what its extension says."""
+
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp"}
 
@@ -170,22 +181,21 @@ class EnterpriseDocumentParser:
 
         if has_api_key:
             try:
-                import litellm
+                from packages.ai.litellm_gateway import litellm_gateway
+
                 b64_data = base64.b64encode(image_bytes).decode("utf-8")
                 mime = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
                 data_url = f"data:{mime};base64,{b64_data}"
 
-                model = getattr(settings, "litellm_vision_model", None) or getattr(settings, "litellm_model", "gpt-4o-mini")
-
-                response = litellm.completion(
-                    model=model,
+                response = litellm_gateway.completion(
                     messages=[
                         {
                             "role": "system",
                             "content": (
                                 "You are an enterprise document OCR system. Extract all text, tabular rows, line items, "
                                 "dates, invoice numbers, purchase order numbers, vendor details, and currency amounts with exact precision. "
-                                "Preserve the layout and formatting. Do not hallucinate or add commentary."
+                                "Preserve the layout and formatting. Do not hallucinate or add commentary. "
+                                "If the image has no readable text, reply with NO_TEXT only."
                             ),
                         },
                         {
@@ -199,13 +209,13 @@ class EnterpriseDocumentParser:
                     temperature=0.0,
                     max_tokens=2000,
                 )
-                extracted_text = response.choices[0].message.content.strip()
-                if extracted_text:
+                extracted_text = (response.choices[0].message.content or "").strip()
+                if extracted_text and extracted_text != "NO_TEXT":
                     return OCRResult(
                         text=extracted_text,
                         confidence=0.95,
                         method="vision_ocr",
-                        metadata={"model": model, "width": width, "height": height}
+                        metadata={"model": getattr(response, "model", settings.litellm_model), "width": width, "height": height}
                     )
             except Exception as vision_err:
                 logger.warning(f"Vision OCR call failed, attempting fallback: {vision_err}")
@@ -255,45 +265,48 @@ class EnterpriseDocumentParser:
 
     def extract_text(self, file_content_bytes: bytes, filename: str) -> str:
         """
-        Extract text from PDF (digital or scanned OCR), image files, CSV, or plain text.
+        Extract text from PDF (digital or scanned OCR), images, Word, Excel, CSV, or plain text.
+
+        Pages on which no text can be read are left out; the result is empty when there is none.
         """
         ext = os.path.splitext(filename.lower())[1]
 
         # 1. Image Files -> Direct OCR
         if ext in IMAGE_EXTENSIONS:
             ocr_res = self.ocr_image(file_content_bytes, filename=filename)
-            return ocr_res.text
+            return "" if ocr_res.method in OCR_WITHOUT_TEXT else ocr_res.text
+
+        if ext == ".docx":
+            return self._extract_docx(file_content_bytes)
+        if ext == ".xlsx":
+            return self._extract_xlsx(file_content_bytes)
 
         # 2. PDF Files -> Digital Text + Scanned Page OCR
         if ext == ".pdf":
             try:
                 doc = fitz.open(stream=file_content_bytes, filetype="pdf")
                 pages_text = []
+                scanned_pages = 0
 
                 for page_num in range(len(doc)):
                     page = doc.load_page(page_num)
                     page_text = page.get_text().strip()
 
                     # Check if this page is a scanned image (very few digital characters)
-                    if len(page_text) < self.min_scanned_page_chars:
+                    if len(page_text) < self.min_scanned_page_chars and scanned_pages < MAX_OCR_PAGES:
+                        scanned_pages += 1
                         pix = page.get_pixmap(dpi=150)
                         img_bytes = pix.tobytes("png")
                         ocr_res = self.ocr_image(img_bytes, filename=f"{filename}_page_{page_num + 1}.png")
-                        if ocr_res.text and not ocr_res.text.startswith("[Scanned Document:"):
-                            pages_text.append(ocr_res.text)
-                        elif page_text:
-                            pages_text.append(page_text)
-                        else:
-                            pages_text.append(ocr_res.text)
+                        pages_text.append(page_text if ocr_res.method in OCR_WITHOUT_TEXT else ocr_res.text)
                     else:
                         pages_text.append(page_text)
 
                 doc.close()
-                extracted = "\n\n".join(pages_text).strip()
-                if extracted:
-                    return extracted
+                return "\n\n".join(text for text in pages_text if text).strip()
             except Exception as e:
                 logger.warning(f"Error reading PDF {filename}: {e}")
+                return ""
 
         # 3. Plain Text / CSV / JSON / Markdown
         try:
@@ -305,11 +318,63 @@ class EnterpriseDocumentParser:
                 # If binary image disguised without extension, attempt OCR
                 try:
                     ocr_res = self.ocr_image(file_content_bytes, filename=filename)
-                    if ocr_res.confidence > 0.4:
+                    if ocr_res.method not in OCR_WITHOUT_TEXT:
                         return ocr_res.text
                 except Exception:
-                    pass
-                return f"[Binary document content: {filename}]"
+                    logger.warning("No text could be read from %s", filename, exc_info=True)
+                return ""
+
+    @staticmethod
+    def _check_office_file(content: bytes) -> None:
+        """Refuse damaged files, and small archives that unpack to a huge size."""
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                size = sum(item.file_size for item in archive.infolist())
+        except zipfile.BadZipFile as exc:
+            raise UnsupportedDocumentError("The file is damaged or not an Office document.") from exc
+        if size > MAX_UNPACKED_OFFICE_SIZE:
+            raise UnsupportedDocumentError("The document is too large when unpacked.")
+
+    def _extract_docx(self, content: bytes) -> str:
+        from docx import Document as WordDocument
+        from docx.table import Table
+
+        self._check_office_file(content)
+        try:
+            lines = []
+            for block in WordDocument(io.BytesIO(content)).iter_inner_content():
+                if isinstance(block, Table):
+                    lines += [" | ".join(cell.text.strip() for cell in row.cells) for row in block.rows]
+                else:
+                    lines.append(block.text)
+        except Exception as exc:
+            raise UnsupportedDocumentError("The Word document could not be read.") from exc
+        return "\n".join(line for line in lines if line.strip(" |"))
+
+    def _extract_xlsx(self, content: bytes) -> str:
+        """One line per row, with the column titles of the sheet so that a figure keeps its meaning."""
+        from openpyxl import load_workbook
+
+        self._check_office_file(content)
+        lines = []
+        try:
+            workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+            for sheet in workbook.worksheets:
+                titles: List[str] = []
+                for row in sheet.iter_rows(values_only=True):
+                    values = ["" if value is None else str(value).strip() for value in row]
+                    if not any(values):
+                        continue
+                    if not titles:
+                        titles = values
+                        lines.append(f"{sheet.title}: " + " | ".join(v for v in values if v))
+                        continue
+                    cells = [f"{t}: {v}" if t else v for t, v in zip(titles, values) if v]
+                    lines.append(", ".join(cells) + ".")
+            workbook.close()
+        except Exception as exc:
+            raise UnsupportedDocumentError("The Excel workbook could not be read.") from exc
+        return "\n".join(lines)
 
     def chunk_text(self, text: str, chunk_size: int = 500, overlap: int = 50) -> List[DocumentChunk]:
         """Split text into semantic chunks for vector and GraphRAG indexing."""

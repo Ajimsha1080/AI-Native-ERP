@@ -7,8 +7,10 @@ import { EmptyState } from "../../components/EmptyState";
 import { ErrorState } from "../../components/ErrorState";
 import { RoleBadge } from "../../components/RoleBadge";
 import { useState, useEffect, useMemo, useCallback } from "react";
+import { useRouter } from "next/navigation";
 
 export default function ActivityPage() {
+  const router = useRouter();
   const { user, canPerform } = useAuth();
   const isOperator = canPerform(["owner", "admin", "manager"]);
 
@@ -66,15 +68,15 @@ export default function ActivityPage() {
   const handleActionNavigate = (action: string) => {
     const lower = (action || '').toLowerCase();
     if (lower.includes('approv') || lower.includes('review')) {
-      window.location.href = '/approvals';
+      router.push('/approvals');
     } else if (lower.includes('po') || lower.includes('procure') || lower.includes('rfp')) {
-      window.location.href = '/procurement';
+      router.push('/procurement');
     } else if (lower.includes('invoice') || lower.includes('payment') || lower.includes('ledger')) {
-      window.location.href = '/finance';
+      router.push('/finance');
     } else if (lower.includes('stock') || lower.includes('sku') || lower.includes('inventor')) {
-      window.location.href = '/inventory';
+      router.push('/inventory');
     } else {
-      window.location.href = '/?query=' + encodeURIComponent(action);
+      router.push('/?query=' + encodeURIComponent(action));
     }
   };
 

@@ -4,14 +4,13 @@ from uuid import uuid4
 from sqlalchemy import text, select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
-from tests.conftest import ASYNC_TEST_DB_URL
+from tests.conftest import APP_DB_URL, ASYNC_TEST_DB_URL
 from packages.database.tenant_context import set_tenant_context
 from packages.database.models import Organization
 from packages.database.models.erp.inventory import Product
 from packages.erp.repositories.inventory_repo import InventoryRepository
 
 # Connect as app_user (non-superuser) so PostgreSQL RLS is strictly enforced
-APP_DB_URL = ASYNC_TEST_DB_URL.replace("postgres:postgres@", "app_user:app_pass@") if "postgres:postgres@" in ASYNC_TEST_DB_URL else ASYNC_TEST_DB_URL
 
 
 @pytest.mark.asyncio

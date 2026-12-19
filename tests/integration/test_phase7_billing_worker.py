@@ -10,20 +10,16 @@ Verifies:
 5. Health check task: real Stripe probe with failure path verification.
 """
 
-import pytest
 import uuid
-from unittest.mock import patch, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
 from fastapi import HTTPException
-from httpx import AsyncClient, ASGITransport
 
 from packages.config.settings import settings
 from packages.billing.stripe_client import StripeBillingClient
-from apps.worker.tasks.health import (
-    check_system_health_task,
-    _check_database_health,
-    _check_external_services
-)
-from apps.api.main import app
+from apps.worker.tasks import health
 
 
 @pytest.mark.asyncio
@@ -64,71 +60,48 @@ async def test_billing_portal_fails_fast_outside_test_environment_without_key():
 
 
 @pytest.mark.asyncio
-async def test_worker_database_health_failure_path():
-    """Verifies real database health check failure handling."""
-    # Simulate DB session connection failure
-    with patch("packages.database.core.AsyncSessionLocal") as mock_session_cls:
-        mock_session_cls.side_effect = ConnectionRefusedError("PostgreSQL connection refused on port 5432")
-        result = await _check_database_health()
-        assert result["status"] == "unhealthy"
-        assert "Database connection failed" in result["issues"][0]
-        assert "checks" in result
+async def test_health_reports_every_check_when_the_database_is_down():
+    """One failing check is reported as critical and does not stop the others."""
+    with patch.object(health, "AsyncSessionLocal", side_effect=ConnectionRefusedError("refused")), patch.object(
+        health, "_check_redis", return_value={"status": "healthy", "queue_depth": 3}
+    ):
+        result = await health.check_system_health_task()
+    assert result["status"] == "unhealthy"
+    assert result["checks"]["database"] == {"status": "critical", "error": "ConnectionRefusedError"}
+    assert result["checks"]["redis"]["queue_depth"] == 3
+    assert "resources" in result["checks"]
+
+
+@pytest.mark.parametrize("depth, expected", [(42, "healthy"), (5000, "warning")])
+def test_health_reads_the_queue_depth(depth, expected):
+    client = MagicMock()
+    client.llen.return_value = depth
+    with patch("redis.from_url", return_value=client):
+        result = health._check_redis()
+    assert (result["status"], result["queue_depth"]) == (expected, depth)
 
 
 @pytest.mark.asyncio
-async def test_worker_redis_and_queue_depth_failure_path():
-    """Verifies real Redis failure path in worker health diagnostics."""
-    with patch("redis.from_url") as mock_redis_from_url:
-        mock_r = MagicMock()
-        mock_r.ping.side_effect = ConnectionError("Redis host unreachable at redis://localhost:6379")
-        mock_redis_from_url.return_value = mock_r
-
-        result = await _check_external_services()
-        assert result["services"]["redis"]["status"] == "unhealthy"
-        assert result["services"]["queue_depth"]["status"] == "unhealthy"
-        assert any("Redis connection failed" in issue for issue in result["issues"])
+async def test_health_reports_unreachable_redis():
+    client = MagicMock()
+    client.ping.side_effect = ConnectionError("unreachable")
+    with patch("redis.from_url", return_value=client):
+        result = await health.check_system_health_task()
+    assert result["checks"]["redis"]["status"] == "critical"
+    assert result["status"] == "unhealthy"
 
 
 @pytest.mark.asyncio
-async def test_worker_queue_depth_real_check():
-    """Verifies real queue depth inspection when Redis is reachable."""
-    with patch("redis.from_url") as mock_redis_from_url:
-        mock_r = MagicMock()
-        mock_r.ping.return_value = True
-        mock_r.llen.return_value = 42
-        mock_redis_from_url.return_value = mock_r
-
-        result = await _check_external_services()
-        assert result["services"]["redis"]["status"] == "healthy"
-        assert result["services"]["queue_depth"]["status"] == "healthy"
-        assert result["services"]["queue_depth"]["depth"] == 42
+@pytest.mark.parametrize(
+    "setting, name", [("openai_api_key", "openai"), ("anthropic_api_key", "anthropic"), ("stripe_secret_key", "stripe")]
+)
+async def test_health_reports_a_refused_provider_key(setting, name):
+    with patch.object(health.settings, setting, "test-key"), patch.object(
+        httpx.AsyncClient, "get", new=AsyncMock(return_value=httpx.Response(401))
+    ):
+        result = await health.check_system_health_task()
+    assert result["checks"][name] == {"status": "warning", "error": "HTTP 401"}
 
 
-@pytest.mark.asyncio
-async def test_worker_llm_provider_reachability_failure_path():
-    """Verifies real failure path when LLM provider returns error response."""
-    with patch.object(settings, "openai_api_key", "sk-proj-test-key"):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 401
-        mock_resp.text = "Unauthorized: Invalid API key"
-
-        with patch("requests.get", return_value=mock_resp):
-            result = await _check_external_services()
-            assert result["services"]["llm_provider"]["status"] == "unhealthy"
-            assert "HTTP 401" in result["services"]["llm_provider"]["error"]
-            assert any("LLM provider check failed" in issue for issue in result["issues"])
-
-
-@pytest.mark.asyncio
-async def test_worker_stripe_reachability_failure_path():
-    """Verifies real failure path when Stripe API returns error response."""
-    with patch.object(settings, "stripe_secret_key", "rk_live_testsecretkey"):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 401
-        mock_resp.text = "Invalid API Key provided"
-
-        with patch("requests.get", return_value=mock_resp):
-            result = await _check_external_services()
-            assert result["services"]["stripe"]["status"] == "unhealthy"
-            assert "HTTP 401" in result["services"]["stripe"]["error"]
-            assert any("Stripe API authentication failed" in issue for issue in result["issues"])
+def test_health_skips_providers_that_are_not_configured():
+    assert health._provider_requests() == {}

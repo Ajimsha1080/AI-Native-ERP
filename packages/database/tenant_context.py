@@ -39,7 +39,10 @@ async def set_tenant_context(session: AsyncSession, org_id: UUID) -> None:
 
     try:
         await session.execute(
-            text("SELECT set_config('app.tenant_id', :org_id, true)"),
+            text(
+                "SELECT set_config('app.tenant_id', :org_id, true), "
+                "set_config('app.auth_email', '', true), set_config('app.auth_user_id', '', true)"
+            ),
             {"org_id": str(org_id)},
         )
     except Exception as e:
@@ -60,6 +63,27 @@ async def set_tenant_context(session: AsyncSession, org_id: UUID) -> None:
         ) from e
 
 
+async def set_auth_lookup(
+    session: AsyncSession, *, email: Optional[str] = None, user_id: Optional[UUID] = None
+) -> None:
+    """
+    Allow this transaction to read the single user row with the given email or id.
+
+    For authentication only, before the tenant is known. Call set_tenant_context() with
+    the user's organization as soon as it has been loaded; that clears this lookup.
+    """
+    conn = await session.connection()
+    if conn.dialect.name == "sqlite":
+        return
+    await session.execute(
+        text(
+            "SELECT set_config('app.auth_email', :email, true), "
+            "set_config('app.auth_user_id', :user_id, true)"
+        ),
+        {"email": email or "", "user_id": str(user_id) if user_id else ""},
+    )
+
+
 async def get_tenant_db(
     current_user: Annotated[UserTokenPayload, Depends(get_current_user)],
 ) -> AsyncGenerator[AsyncSession, None]:
@@ -72,10 +96,6 @@ async def get_tenant_db(
             await session.rollback()
             raise
         finally:
-            try:
-                await session.execute(text("SELECT set_config('app.tenant_id', '', false)"))
-            except Exception:
-                pass
             await session.close()
 
 
@@ -110,10 +130,6 @@ async def get_optional_tenant_db(
             await session.rollback()
             raise
         finally:
-            try:
-                await session.execute(text("SELECT set_config('app.tenant_id', '', false)"))
-            except Exception:
-                pass
             await session.close()
 
 

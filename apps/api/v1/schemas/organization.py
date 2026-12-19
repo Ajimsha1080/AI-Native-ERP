@@ -1,8 +1,9 @@
 """Organization schemas."""
 
 from typing import Optional, Dict, Any, List
-from pydantic import BaseModel, ConfigDict
-from datetime import datetime
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from datetime import date, datetime
+from decimal import Decimal
 from uuid import UUID
 
 
@@ -24,8 +25,23 @@ class OrganizationResponse(BaseModel):
     timezone: Optional[str] = None
     plan: str = 'free'
     status: str = 'active'
+    books_closed_through: Optional[date] = None
+    direct_approval_limit: Optional[Decimal] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+
+class OrganizationUpdate(BaseModel):
+    """Fields that are left out keep their value."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(default=None, min_length=2, max_length=255)
+    email: Optional[EmailStr] = None
+    direct_approval_limit: Optional[Decimal] = Field(
+        default=None, ge=0, max_digits=15, decimal_places=2,
+        description="Payments, stock changes, orders and journal entries above it need a second person",
+    )
 
 
 class WorkspaceResponse(BaseModel):

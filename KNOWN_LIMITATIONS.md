@@ -21,7 +21,7 @@ This document records the current known technical limitations, architectural con
 ## 2. Authentication & Identity Management
 
 1. **SCIM 2.0 Directory Sync**:
-   - Enterprise SAML/SSO is supported via Google, Azure AD, and Okta OAuth/OIDC providers. Automated SCIM (System for Cross-domain Identity Management) directory synchronization is currently not implemented; user deprovisioning must be performed via the REST API (`DELETE /api/v1/users/{id}`) or UI admin console.
+   - Single sign-on (SAML / OIDC / SSO) and SCIM 2.0 directory synchronization are not implemented; authentication uses email/password with optional TOTP MFA and recovery codes. User provisioning and removal are performed via the REST API (`DELETE /api/v1/users/{id}`) or admin console.
 
 2. **Hardware Security Keys (WebAuthn / FIDO2)**:
    - Authentication supports Argon2id passwords with time/memory cost parameters exceeding OWASP standards, JWT rotation with family tracking, and TOTP MFA. Direct WebAuthn / FIDO2 hardware biometric key integration is planned for a future minor release.
@@ -47,7 +47,7 @@ This document records the current known technical limitations, architectural con
    - The platform strictly prohibits canned, simulated, or mock fallbacks in all production pathways. If external LLM or embedding providers are unreachable or unconfigured, endpoints return an explicit HTTP 503 (`Service Unavailable`) instead of returning simulated data or hash-based approximations.
 
 2. **Embedding Model & Vector Dimension Coupling**:
-   - The pgvector schema and dense knowledge retrieval are strictly coupled to 1536-dimensional embeddings (e.g., OpenAI `text-embedding-3-small`). Using self-hosted embedding models (e.g., Ollama, HuggingFace) requires matching the 1536 dimension or creating an Alembic migration to resize the `embedding` column on `knowledge_chunks`.
+   - Dense embeddings are stored as JSON on `knowledge_chunks` and searched in memory per tenant, configured for 1536-dimensional embeddings (e.g., OpenAI `text-embedding-3-small`). Using self-hosted embedding models (e.g., Ollama, HuggingFace) requires matching the 1536 dimension or updating `EMBEDDING_DIMENSION`.
 
 3. **Dual-Human Approval Boundaries**:
    - State-changing agent operations (disbursements, POs, inventory adjustments) exceeding the `$1,000.00` threshold strictly enforce server-side dual-approval: two distinct users with `manager`, `admin`, or `owner` roles must approve. The requester is cryptographically and server-side barred from approving their own request. Organizations with only a single employee must adjust the organization approval threshold or add a second manager.
@@ -56,4 +56,4 @@ This document records the current known technical limitations, architectural con
    - Access token revocation and session blacklisting require an active Redis instance. If Redis becomes unreachable outside automated test environments, the auth gateway fails closed with HTTP 503 to prevent serving potentially revoked credentials.
 
 5. **SCIM 2.0 Directory Ingestion**:
-   - While OIDC / OAuth SSO is architecturally supported, automated inbound SCIM 2.0 user provisioning and deprovisioning is not yet implemented. Deprovisioning must be conducted via the user management API or admin dashboard.
+   - Single sign-on (OIDC / SAML) and automated inbound SCIM 2.0 provisioning are not implemented. User management is conducted via the user management API or admin dashboard.

@@ -1,15 +1,15 @@
 """
 Celery Application Instance for AI-Native ERP Worker.
 
-Configured for production-grade task execution with Redis broker/backend,
-rate limiting, task persistence, beat scheduling, and automatic retries.
+Worker: celery -A apps.worker.celery worker
+Beat:   celery -A apps.worker.celery beat   (exactly one instance, or scheduled tasks run twice)
 """
 
 import os
+
 from celery import Celery
 from celery.schedules import crontab
 
-# Determine broker and backend dynamically from environment or settings
 broker_url = (
     os.getenv("CELERY_BROKER_URL")
     or os.getenv("REDIS_URL")
@@ -26,19 +26,28 @@ celery_app = Celery(
     broker=broker_url,
     backend=backend_url,
     include=[
+        "apps.worker.tasks.agent_runs",
         "apps.worker.tasks.agents",
-        "apps.worker.tasks.tools",
+        "apps.worker.tasks.billing",
+        "apps.worker.tasks.cleanup",
         "apps.worker.tasks.connectors",
-        "apps.worker.tasks.workflows",
         "apps.worker.tasks.data",
+        "apps.worker.tasks.health",
+        "apps.worker.tasks.imports",
         "apps.worker.tasks.notifications",
+        "apps.worker.tasks.reports",
+        "apps.worker.tasks.tools",
+        "apps.worker.tasks.workflows",
     ],
 )
+# The API publishes through this app as well, so shared tasks use this broker
+celery_app.set_default()
 
 celery_app.conf.update(
     task_serializer="json",
     accept_content=["json"],
     result_serializer="json",
+    result_expires=24 * 3600,
     timezone="UTC",
     enable_utc=True,
     task_track_started=True,
@@ -47,48 +56,49 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     worker_max_tasks_per_child=1000,
     task_acks_late=True,
-    worker_disable_rate_limits=False,
     task_reject_on_worker_lost=True,
+    # A task that is not acknowledged is delivered again after this time; it must be
+    # longer than the longest task or the task would run twice
+    broker_transport_options={"visibility_timeout": 2 * 3600},
+    broker_connection_retry_on_startup=True,
     worker_hijack_root_logger=False,
     worker_log_color=False,
     worker_log_format="[%(asctime)s: %(levelname)s/%(processName)s] %(message)s",
     worker_task_log_format="[%(asctime)s: %(levelname)s/%(processName)s][%(task_id)s] %(message)s",
+    # Keys are task names
     task_annotations={
-        "apps.worker.tasks.agents.*": {
-            "rate_limit": "10/m",
-        },
-        "apps.worker.tasks.tools.*": {
-            "rate_limit": "30/m",
-        },
-        "apps.worker.tasks.connectors.*": {
-            "rate_limit": "20/m",
-        },
-        "apps.worker.tasks.workflows.*": {
-            "rate_limit": "5/m",
-        },
-        "apps.worker.tasks.data.*": {
-            "rate_limit": "15/m",
-        },
-        "apps.worker.tasks.notifications.*": {
-            "rate_limit": "100/m",
-        },
+        "agent.execute_agent": {"rate_limit": "10/m"},
+        "tasks.run_agent_async": {"rate_limit": "10/m"},
+        "tool.execute_tool": {"rate_limit": "30/m"},
+        "connector.test_connection": {"rate_limit": "20/m"},
+        "connector.sync_data": {"rate_limit": "20/m"},
     },
     beat_schedule={
-        "cleanup-logs": {
-            "task": "apps.worker.tasks.cleanup.cleanup_old_logs",
-            "schedule": crontab(minute=0, hour=0),  # Daily at midnight
+        "cleanup-old-executions": {
+            "task": "cleanup.cleanup_old_executions",
+            "schedule": crontab(minute=0, hour=0),
+        },
+        "erase-closed-organizations": {
+            "task": "cleanup.erase_closed_organizations",
+            "schedule": crontab(minute=30, hour=1),
+        },
+        "mark-overdue-invoices": {
+            "task": "sales.mark_overdue_invoices",
+            "schedule": crontab(minute=10, hour=0),
         },
         "cleanup-temp-files": {
-            "task": "apps.worker.tasks.cleanup.cleanup_temp_files",
-            "schedule": crontab(minute=0, hour=3),  # Daily at 3 AM
-        },
-        "update-stats": {
-            "task": "apps.worker.tasks.stats.update_usage_stats",
-            "schedule": crontab(minute=0, hour=1),  # Daily at 1 AM
+            "task": "cleanup.cleanup_temp_files",
+            "schedule": crontab(minute=0, hour=3),
         },
         "check-health": {
-            "task": "apps.worker.tasks.health.check_system_health",
-            "schedule": crontab(minute=0, hour=6),  # Daily at 6 AM
+            "task": "health.check_system_health",
+            "schedule": crontab(minute="*/15"),
+            "options": {"expires": 10 * 60},
+        },
+        "run-due-workflows": {
+            "task": "workflow.run_due_workflows",
+            "schedule": crontab(),
+            "options": {"expires": 50},
         },
     },
     beat_schedule_filename="/tmp/celerybeat-schedule",  # nosec B108

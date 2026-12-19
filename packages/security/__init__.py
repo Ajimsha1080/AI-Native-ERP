@@ -14,14 +14,7 @@ from .middleware import (
     get_api_key_auth,
 )
 
-from .rates import (
-    RateLimiter,
-    get_rate_limiter,
-    SecurityRateLimits,
-    check_endpoint_rate_limit,
-    get_rate_limit_headers,
-    cleanup_rate_limit_data
-)
+from .rates import RateLimiter, get_rate_limiter, rate_limiter
 
 from .utils import (
     generate_secure_token,
@@ -59,10 +52,7 @@ __all__ = [
     # Rates
     'RateLimiter',
     'get_rate_limiter',
-    'SecurityRateLimits',
-    'check_endpoint_rate_limit',
-    'get_rate_limit_headers',
-    'cleanup_rate_limit_data',
+    'rate_limiter',
     # Utils
     'generate_secure_token',
     'generate_uuid',

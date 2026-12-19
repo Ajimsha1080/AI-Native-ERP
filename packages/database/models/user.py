@@ -2,12 +2,14 @@ from typing import List, Optional
 from datetime import datetime, timedelta
 from sqlalchemy import (
     Float,
-    Column, String, Text, Integer, Boolean, DateTime, ForeignKey,
-    Index, UniqueConstraint, CheckConstraint, Enum as SQLEnum, JSON
+    BigInteger, Column, String, Text, Integer, Boolean, DateTime, ForeignKey,
+    Index, UniqueConstraint, CheckConstraint, text, Enum as SQLEnum, JSON
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from uuid import uuid4
+
+from packages.security.encryption import EncryptedString
 
 from .base import TenantIDMixin, Base, EnumCol, utc_now
 
@@ -96,7 +98,9 @@ class User(TenantIDMixin, Base):
 
     # Two-Factor Authentication
     mfa_enabled = Column(Boolean, default=False)
-    mfa_secret = Column(String(255), nullable=True)
+    mfa_secret = Column(EncryptedString, nullable=True)
+    mfa_recovery_codes = Column(JSON, nullable=True)  # Hashes of the unused codes
+    mfa_last_counter = Column(BigInteger, nullable=True)  # A code is accepted only once
     mfa_method = Column(String(50), nullable=True)  # TOTP, SMS, EMAIL
 
     # Session Management
@@ -144,6 +148,8 @@ class User(TenantIDMixin, Base):
     # Constraints
     __table_args__ = (
         UniqueConstraint('organization_id', 'email', name='uix_user_org_email'),
+        # Login starts from the email alone, so it must identify exactly one account.
+        Index('uix_user_email_lower', text('lower(email)'), unique=True),
         CheckConstraint(
             "status IN ('active', 'inactive', 'suspended', 'pending', 'archived')",
             name='chk_user_status'

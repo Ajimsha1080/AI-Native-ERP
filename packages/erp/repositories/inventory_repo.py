@@ -15,12 +15,14 @@ from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.database.models.erp.inventory import (
     Product, Warehouse, StockLevel, StockMovement, MovementType
 )
+
+from packages.erp.validation import require_in_tenant
 
 
 class InsufficientStockError(Exception):
@@ -59,6 +61,7 @@ class InventoryRepository:
         unit_of_measure: str = "unit",
         description: Optional[str] = None,
         category: Optional[str] = None,
+        currency: str = "USD",
     ) -> Product:
         product = Product(
             organization_id=organization_id,
@@ -66,6 +69,7 @@ class InventoryRepository:
             name=name,
             unit_price=unit_price,
             cost_price=cost_price,
+            currency=currency,
             unit_of_measure=unit_of_measure,
             description=description,
             category=category,
@@ -80,13 +84,34 @@ class InventoryRepository:
         )
         return result.scalar_one_or_none()
 
+    def _product_filters(self, organization_id: UUID, search: Optional[str] = None, active_only: bool = False):
+        filters = [Product.organization_id == organization_id, Product.is_deleted == False]
+        if active_only:
+            filters.append(Product.is_active == 1)
+        if search:
+            term = f"%{search.strip()}%"
+            filters.append(or_(Product.sku.ilike(term), Product.name.ilike(term), Product.category.ilike(term)))
+        return filters
+
+    async def count_products(
+        self, organization_id: UUID, search: Optional[str] = None, active_only: bool = False
+    ) -> int:
+        filters = self._product_filters(organization_id, search=search, active_only=active_only)
+        return int((await self._session.execute(select(func.count(Product.id)).where(*filters))).scalar_one())
+
     async def list_products(
-        self, organization_id: UUID, page: int = 1, page_size: int = 20
+        self,
+        organization_id: UUID,
+        page: int = 1,
+        page_size: int = 20,
+        search: Optional[str] = None,
+        active_only: bool = False,
     ) -> list[Product]:
         offset = (page - 1) * page_size
+        filters = self._product_filters(organization_id, search=search, active_only=active_only)
         result = await self._session.execute(
             select(Product)
-            .where(Product.organization_id == organization_id, Product.is_deleted == False)
+            .where(*filters)
             .offset(offset)
             .limit(page_size)
             .order_by(Product.name)
@@ -148,20 +173,21 @@ class InventoryRepository:
     # ── Stock Levels ──────────────────────────────────────────
 
     async def get_stock_level(
-        self, product_id: UUID, warehouse_id: UUID
+        self, product_id: UUID, warehouse_id: UUID, *, for_update: bool = False
     ) -> Optional[StockLevel]:
-        result = await self._session.execute(
-            select(StockLevel).where(
-                StockLevel.product_id == product_id,
-                StockLevel.warehouse_id == warehouse_id,
-            )
+        query = select(StockLevel).where(
+            StockLevel.product_id == product_id,
+            StockLevel.warehouse_id == warehouse_id,
         )
+        if for_update:
+            query = query.with_for_update()
+        result = await self._session.execute(query)
         return result.scalar_one_or_none()
 
     async def get_or_create_stock_level(
         self, organization_id: UUID, product_id: UUID, warehouse_id: UUID
     ) -> StockLevel:
-        level = await self.get_stock_level(product_id, warehouse_id)
+        level = await self.get_stock_level(product_id, warehouse_id, for_update=True)
         if level is None:
             level = StockLevel(
                 organization_id=organization_id,
@@ -200,6 +226,8 @@ class InventoryRepository:
             InsufficientStockError: If delta is negative and would result in
                                     quantity_on_hand < 0.
         """
+        await require_in_tenant(self._session, Product, organization_id, [product_id], "Product")
+        await require_in_tenant(self._session, Warehouse, organization_id, [warehouse_id], "Warehouse")
         level = await self.get_or_create_stock_level(organization_id, product_id, warehouse_id)
 
         new_qty = level.quantity_on_hand + delta

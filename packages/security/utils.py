@@ -4,6 +4,7 @@ Security utilities.
 Provides various security-related utility functions.
 """
 
+import os
 import uuid
 import secrets
 import string

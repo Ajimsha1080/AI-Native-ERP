@@ -9,26 +9,75 @@ from typing import Dict, Any, List, Optional
 from uuid import UUID
 from datetime import date
 
+from sqlalchemy import func, select
+
 from packages.database.core import AsyncSessionLocal
 from packages.database.tenant_context import set_tenant_context
 from packages.erp.services.inventory_service import InventoryService
 from packages.erp.services.sales_service import SalesService
 from packages.erp.services.purchasing_service import PurchasingService
 from packages.erp.services.accounting_service import AccountingService
-from packages.database.models.erp.inventory import MovementType
-from packages.database.models.erp.accounting import AccountType
+from packages.database.models.erp.inventory import Product, StockLevel, Warehouse
+from packages.database.models.erp.purchasing import PurchaseOrder, Vendor
+from packages.database.models.erp.sales import Customer, Invoice, InvoiceStatus, Payment, SalesOrder
 from packages.agents.approval_service import propose_state_changing_action
 
 
+# Records a list tool returns at most. Totals come from the summary tools, which have no limit.
+LIST_LIMIT = 200
+
+
 # ── Inventory Tools ───────────────────────────────────────────
+
+async def tool_get_inventory(organization_id: UUID, sku: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Stock on hand with product and warehouse names."""
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        query = (
+            select(Product.id, Product.sku, Product.name, Warehouse.id, Warehouse.name, StockLevel.quantity_on_hand)
+            .join(StockLevel, StockLevel.product_id == Product.id)
+            .join(Warehouse, Warehouse.id == StockLevel.warehouse_id)
+            .where(Product.organization_id == organization_id, Product.is_deleted == False)  # noqa: E712
+            .order_by(Product.sku, Warehouse.name)
+            .limit(LIST_LIMIT)
+        )
+        if sku:
+            query = query.where(func.lower(Product.sku) == sku.strip().lower())
+        rows = (await session.execute(query)).all()
+        return [
+            {
+                "product_id": str(product_id),
+                "sku": product_sku,
+                "name": name,
+                "warehouse_id": str(warehouse_id),
+                "warehouse": warehouse,
+                "quantity": float(quantity),
+            }
+            for product_id, product_sku, name, warehouse_id, warehouse, quantity in rows
+        ]
+
+
 
 async def tool_list_products(organization_id: UUID) -> List[Dict[str, Any]]:
     """Get list of active inventory products."""
     async with AsyncSessionLocal() as session:
         await set_tenant_context(session, organization_id)
         service = InventoryService(session)
-        products = await service.list_products(organization_id)
+        products = await service.list_products(organization_id, page_size=LIST_LIMIT)
         return [{"id": str(p.id), "sku": p.sku, "name": p.name, "unit_price": float(p.unit_price)} for p in products]
+
+
+async def tool_count_records(organization_id: UUID, kind: str) -> int:
+    """Number of customers or vendors."""
+    model = {"customers": Customer, "vendors": Vendor}[kind]
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        result = await session.execute(
+            select(func.count(model.id)).where(
+                model.organization_id == organization_id, model.is_deleted == False  # noqa: E712
+            )
+        )
+        return result.scalar_one()
 
 
 async def tool_check_stock(organization_id: UUID, warehouse_id: Optional[UUID] = None) -> List[Dict[str, Any]]:
@@ -82,7 +131,7 @@ async def tool_list_customers(organization_id: UUID) -> List[Dict[str, Any]]:
     async with AsyncSessionLocal() as session:
         await set_tenant_context(session, organization_id)
         service = SalesService(session)
-        customers = await service.list_customers(organization_id)
+        customers = await service.list_customers(organization_id, page_size=LIST_LIMIT)
         return [{"id": str(c.id), "name": c.name, "email": c.email} for c in customers]
 
 
@@ -91,8 +140,80 @@ async def tool_list_invoices(organization_id: UUID) -> List[Dict[str, Any]]:
     async with AsyncSessionLocal() as session:
         await set_tenant_context(session, organization_id)
         service = SalesService(session)
-        invoices = await service.list_invoices(organization_id)
+        invoices = await service.list_invoices(organization_id, page_size=LIST_LIMIT)
         return [{"id": str(i.id), "invoice_number": i.invoice_number, "status": str(i.status.value), "total": float(i.total_amount)} for i in invoices]
+
+
+def _open_invoices_query(organization_id: UUID):
+    """Issued invoices with the amount still owed, for those not fully paid."""
+    paid = (
+        select(func.coalesce(func.sum(Payment.amount), 0))
+        .where(Payment.invoice_id == Invoice.id)
+        .correlate(Invoice)
+        .scalar_subquery()
+    )
+    return select(Invoice, (Invoice.total_amount - paid).label("outstanding")).where(
+        Invoice.organization_id == organization_id,
+        Invoice.is_deleted == False,  # noqa: E712
+        Invoice.status.in_([InvoiceStatus.SENT, InvoiceStatus.OVERDUE]),
+    )
+
+
+async def tool_pending_invoices(organization_id: UUID) -> List[Dict[str, Any]]:
+    """Issued invoices that are not fully paid, the earliest due first."""
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        rows = await session.execute(
+            _open_invoices_query(organization_id).order_by(Invoice.due_date).limit(LIST_LIMIT)
+        )
+        return [
+            {
+                "id": str(invoice.id),
+                "invoice_number": invoice.invoice_number,
+                "status": invoice.status.value,
+                "due_date": invoice.due_date.isoformat(),
+                "total": float(invoice.total_amount),
+                "outstanding": float(outstanding),
+                "currency": invoice.currency,
+            }
+            for invoice, outstanding in rows
+        ]
+
+
+async def tool_revenue_summary(organization_id: UUID) -> Dict[str, Any]:
+    """Invoiced, collected and outstanding amounts per currency, over all invoices."""
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        issued = [InvoiceStatus.SENT, InvoiceStatus.OVERDUE, InvoiceStatus.PAID]
+        live = (
+            Invoice.organization_id == organization_id,
+            Invoice.is_deleted == False,  # noqa: E712
+            Invoice.status.in_(issued),
+        )
+        invoiced = await session.execute(
+            select(Invoice.currency, func.count(Invoice.id), func.sum(Invoice.total_amount))
+            .where(*live)
+            .group_by(Invoice.currency)
+        )
+        collected = await session.execute(
+            select(Invoice.currency, func.sum(Payment.amount))
+            .join(Payment, Payment.invoice_id == Invoice.id)
+            .where(*live)
+            .group_by(Invoice.currency)
+        )
+        paid = {currency: amount for currency, amount in collected.all()}
+        return {
+            "by_currency": [
+                {
+                    "currency": currency,
+                    "invoice_count": count,
+                    "invoiced": float(total),
+                    "collected": float(paid.get(currency, 0)),
+                    "outstanding": float(total - paid.get(currency, 0)),
+                }
+                for currency, count, total in invoiced.all()
+            ]
+        }
 
 
 async def tool_record_payment(
@@ -136,7 +257,7 @@ async def tool_list_vendors(organization_id: UUID) -> List[Dict[str, Any]]:
     async with AsyncSessionLocal() as session:
         await set_tenant_context(session, organization_id)
         service = PurchasingService(session)
-        vendors = await service.list_vendors(organization_id)
+        vendors = await service.list_vendors(organization_id, page_size=LIST_LIMIT)
         return [{"id": str(v.id), "name": v.name, "email": v.email} for v in vendors]
 
 
@@ -172,6 +293,46 @@ async def tool_create_purchase_order(
             "amount": total_amount,
             "message": f"Purchase order for ${total_amount:,.2f} requires human approval."
         }
+
+
+async def tool_list_sales_orders(organization_id: UUID) -> List[Dict[str, Any]]:
+    """Recent sales orders."""
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        rows = await session.execute(
+            select(SalesOrder, Customer.name)
+            .join(Customer, Customer.id == SalesOrder.customer_id)
+            .where(SalesOrder.organization_id == organization_id, SalesOrder.is_deleted == False)  # noqa: E712
+            .order_by(SalesOrder.created_at.desc())
+            .limit(LIST_LIMIT)
+        )
+        return [
+            {
+                "id": str(order.id), "order_number": order.order_number, "customer": customer,
+                "status": order.status.value, "total": float(order.total_amount),
+            }
+            for order, customer in rows
+        ]
+
+
+async def tool_list_purchase_orders(organization_id: UUID) -> List[Dict[str, Any]]:
+    """Recent purchase orders."""
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        rows = await session.execute(
+            select(PurchaseOrder, Vendor.name)
+            .join(Vendor, Vendor.id == PurchaseOrder.vendor_id)
+            .where(PurchaseOrder.organization_id == organization_id, PurchaseOrder.is_deleted == False)  # noqa: E712
+            .order_by(PurchaseOrder.created_at.desc())
+            .limit(LIST_LIMIT)
+        )
+        return [
+            {
+                "id": str(order.id), "po_number": order.po_number, "vendor": vendor,
+                "status": order.status.value, "total": float(order.total_amount),
+            }
+            for order, vendor in rows
+        ]
 
 
 # ── Accounting Tools ──────────────────────────────────────────

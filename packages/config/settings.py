@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     environment: str = "development"
     root_path: str = ""
 
+    # Public address of the web app. Links in emails and billing redirects use it.
+    frontend_url: str = "http://localhost:3000"
+
     # Database
     database_url: str = "postgresql://agentic_user:agentic_password@localhost:5432/agentic_platform"
 
@@ -29,12 +32,17 @@ class Settings(BaseSettings):
 
     # Security
     secret_key: str = "change-me-in-production"
+    # Encrypts stored connector credentials. Falls back to secret_key when empty; set it
+    # separately so that rotating secret_key does not make those credentials unreadable.
+    encryption_key: str = ""
+    # Comma-separated host names on a private network that connectors may call (on-premise ERP)
+    connector_private_hosts: str = ""
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
 
     # Email (optional)
-    smtp_host: str = "smtp.gmail.com"
+    smtp_host: str = ""  # Empty: emails are only logged (not allowed to pass silently in production)
     smtp_port: int = 587
     smtp_user: str = ""
     smtp_password: str = ""
@@ -43,21 +51,15 @@ class Settings(BaseSettings):
     # LLM Provider
     llm_provider: str = "openai"
     openai_api_key: str = ""
-    openai_model: str = "gpt-4-turbo-preview"
-    openai_temperature: float = 0.7
-    openai_max_tokens: int = 4000
 
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-3-opus-20240229"
-    anthropic_temperature: float = 0.7
 
     google_api_key: str = ""
-    google_model: str = "gemini-pro"
-    google_temperature: float = 0.7
 
-    # LiteLLM Universal Gateway
+    # Model for chat, agents, RAG answers and scans. The fallbacks are tried in order; models
+    # whose provider has no key above are skipped.
     litellm_model: str = "gpt-4o-mini"
-    litellm_fallback_models: Union[List[str], str] = ["claude-3-5-sonnet-20240620", "gemini/gemini-1.5-flash"]
+    litellm_fallback_models: Union[List[str], str] = ["claude-haiku-5-5", "gemini/gemini-flash-latest"]
     litellm_timeout: int = 30
     litellm_max_retries: int = 2
 
@@ -115,8 +117,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
 
     # MFA
-    mfa_enabled: bool = False
-    mfa_issuer: str = "Agentic Platform"
+    mfa_issuer: str = "Agentic ERP"
 
     # SSO
     sso_enabled: bool = False
@@ -125,7 +126,8 @@ class Settings(BaseSettings):
     # RAG & Embeddings
     embedding_model: str = "text-embedding-3-small"
     embedding_dimension: int = 1536
-
+    # A second model call checks every claim of an answer against its sources
+    rag_verify_claims: bool = True
 
     # Workflow Engine
     workflow_engine: str = "celery"  # celery, airflow
@@ -228,6 +230,8 @@ class Settings(BaseSettings):
 
     # Monitoring
     prometheus_enabled: bool = True
+    # Bearer token required to read /metrics. In production /metrics is disabled while empty.
+    metrics_token: str = ""
     prometheus_port: int = 9090
 
     @model_validator(mode="after")
@@ -244,11 +248,13 @@ class Settings(BaseSettings):
                     "FATAL SECURITY CONFIGURATION: 'show_errors_in_browser' must be False in production/staging environments!"
                 )
         if env in ("production", "prod"):
-            if not self.stripe_secret_key or not self.stripe_secret_key.strip():
-                raise ValueError(
-                    "FATAL STRIPE CONFIGURATION: 'stripe_secret_key' is required in production environment! Refusing startup with mock billing."
-                )
+            if not self.frontend_url.startswith("https://") and "localhost" not in self.frontend_url:
+                raise ValueError("FATAL CONFIGURATION: 'frontend_url' must use https:// in production.")
         return self
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment.strip().lower() in ("production", "prod")
 
     model_config = SettingsConfigDict(
         env_file=".env",

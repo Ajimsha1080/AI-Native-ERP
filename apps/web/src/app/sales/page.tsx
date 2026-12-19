@@ -1,313 +1,236 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
-import Link from "next/link";
-import { apiClient } from "../../lib/api-client";
-import { useAuth } from "../../lib/auth-context";
-import { Pagination } from "../../components/Pagination";
-import { EmptyState } from "../../components/EmptyState";
-import { ErrorState } from "../../components/ErrorState";
-import { RoleBadge } from "../../components/RoleBadge";
+import { useState } from "react";
+import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, formStyle, formatDate, inputStyle, useAction, useLoad } from "@/components/ui";
+import { Latest, OrderLines, formValues, money, newLine, quantity, today, type Product, type Warehouse } from "@/components/erp";
+import { apiClient } from "@/lib/api-client";
+import { useAuth } from "@/lib/auth-context";
 
-interface OpportunityItem {
-  id?: string;
+interface Customer {
+  id: string;
   name: string;
-  account: string;
-  value: string;
-  stage: string;
-  probability: string;
-  expected_close?: string;
+  email: string | null;
+  phone: string | null;
+  currency: string;
+  is_active?: number;
 }
 
-interface SalesDashboardData {
-  insight?: { title: string; description: string };
-  kpis?: Array<{ label: string; value: string; delta: string; trend: string }>;
-  opportunities?: OpportunityItem[];
+interface SalesOrder {
+  id: string;
+  customer_id: string;
+  order_number: string;
+  order_date: string;
+  status: string;
+  currency: string;
+  lines: { id: string; product_id: string; quantity: string; quantity_shipped?: string; line_total: string }[];
 }
+
+type Form =
+  | { kind: "customer" }
+  | { kind: "edit_customer"; customer: Customer }
+  | { kind: "order" }
+  | { kind: "ship"; order: SalesOrder }
+  | { kind: "return"; order: SalesOrder };
 
 export default function SalesPage() {
-  const { user, canPerform } = useAuth();
-  const [data, setData] = useState<SalesDashboardData | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
-  const [stageFilter, setStageFilter] = useState("all");
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(5);
+  const { canPerform } = useAuth();
+  const canEdit = canPerform(["owner", "admin", "manager"]);
+  const orders = useLoad<SalesOrder[]>("/api/v1/sales/orders?page_size=100");
+  const customers = useLoad<Customer[]>("/api/v1/sales/customers?page_size=100");
+  const products = useLoad<Product[]>("/api/v1/inventory/products?page_size=100");
+  const warehouses = useLoad<Warehouse[]>("/api/v1/inventory/warehouses");
+  const { busy, notice, run } = useAction();
+  const [form, setForm] = useState<Form | null>(null);
+  const [lines, setLines] = useState(() => [newLine()]);
 
-  const canManageSales = canPerform(["owner", "admin", "manager"]);
-
-  const fetchData = useCallback(() => {
-    setIsLoading(true);
-    setError(null);
-    apiClient
-      .get("/api/v1/dashboard/sales")
-      .then((res) => {
-        setData(res);
-        setIsLoading(false);
-      })
-      .catch((err) => {
-        setError(err.message || "Failed to load sales pipeline");
-        setIsLoading(false);
-      });
-  }, []);
-
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
-
-  // Filter opportunities
-  const filteredOpportunities = useMemo(() => {
-    const list = data?.opportunities || [];
-    return list.filter((opp) => {
-      const matchSearch =
-        opp.name.toLowerCase().includes(search.toLowerCase()) ||
-        opp.account.toLowerCase().includes(search.toLowerCase());
-      const matchStage =
-        stageFilter === "all" || opp.stage.toLowerCase().includes(stageFilter.toLowerCase());
-      return matchSearch && matchStage;
-    });
-  }, [data, search, stageFilter]);
-
-  // Paginated opportunities
-  const paginatedOpportunities = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredOpportunities.slice(start, start + pageSize);
-  }, [filteredOpportunities, page, pageSize]);
+  const change = async (action: () => Promise<unknown>, text: string) => {
+    if (await run(action, text)) {
+      setForm(null);
+      orders.reload();
+      customers.reload();
+    }
+  };
+  const step = (order: SalesOrder, name: string, text: string, body?: object) => change(() => apiClient.post(`/api/v1/sales/orders/${order.id}/${name}`, body), text);
+  const save = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!form) return;
+    const values = formValues(e.currentTarget);
+    if (form.kind === "customer") return change(() => apiClient.post("/api/v1/sales/customers", values), "The customer was created.");
+    if (form.kind === "edit_customer") return change(() => apiClient.patch(`/api/v1/sales/customers/${form.customer.id}`, values), "The customer was updated.");
+    if (form.kind === "ship") {
+      const shipLines = form.order.lines
+        .filter((l) => Number(values[`line-${l.id}`]) > 0)
+        .map((l) => ({ order_line_id: l.id, quantity: values[`line-${l.id}`] }));
+      return step(form.order, "ship", "The goods left the stock.", { warehouse_id: values.warehouse_id, lines: shipLines });
+    }
+    if (form.kind === "return") {
+      const retLines = form.order.lines
+        .filter((l) => Number(values[`line-${l.id}`]) > 0)
+        .map((l) => ({ sales_order_line_id: l.id, quantity: values[`line-${l.id}`] }));
+      return change(() => apiClient.post("/api/v1/sales/returns", {
+        sales_order_id: form.order.id,
+        warehouse_id: values.warehouse_id,
+        return_number: values.return_number,
+        return_date: values.return_date,
+        reason: values.reason,
+        lines: retLines,
+      }), "The customer return was recorded.");
+    }
+    const body = {
+      ...values,
+      currency: customers.data?.find((c) => c.id === values.customer_id)?.currency,
+      lines: lines.map((l) => ({ product_id: l.product_id, quantity: l.quantity, unit_price: l.price })),
+    };
+    return change(() => apiClient.post("/api/v1/sales/orders", body), "The draft order was created.");
+  };
+  const productName = (id: string) => products.data?.find((p) => p.id === id)?.name || "Product";
 
   return (
-    <main className="main">
-      <div className="topbar">
-        <div className="flex items-center gap-3">
-          <div className="breadcrumb">Sales</div>
-          <RoleBadge />
-        </div>
-        <div className="search-bar">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-          </svg>
-          <input
-            type="text"
-            placeholder="Search accounts, deals..."
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
-          />
-                  </div>
-      </div>
-
-      <div className="content">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-          <div>
-            <h1 className="display" style={{ fontSize: "24px" }}>Sales Pipeline</h1>
-            <p className="text-sm text-dim">Active deal conversions, pipeline velocity, and revenue forecasting</p>
-          </div>
-          <div className="flex items-center gap-2">
-            {canManageSales && (
-              <Link
-                href="/?context=Sales&query=Create%20new%20sales%20opportunity%20for%20"
-                className="btn btn-secondary flex items-center gap-1"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
-                New Opportunity
-              </Link>
-            )}
-            <Link href="/?context=Sales" className="btn btn-primary" style={{ background: "var(--ai-core)" }}>
-              Ask Sales Agent
-            </Link>
-          </div>
-        </div>
-
-        {/* Loading State */}
-        {isLoading && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
-            <div className="skeleton" style={{ height: "64px", borderRadius: "8px" }} />
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: "16px" }}>
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-            </div>
-            <div className="skeleton" style={{ height: "320px", borderRadius: "8px" }} />
-          </div>
-        )}
-
-        {/* Error State */}
-        {!isLoading && error && (
-          <ErrorState
-            title="Failed to load sales pipeline"
-            message={error}
-            onRetry={fetchData}
-          />
-        )}
-
-        {/* Loaded Content */}
-        {!isLoading && !error && data && (
-          <>
-            {/* AI Insight Card */}
-            {data.insight && (
-              <div className="ai-insight" style={{ marginBottom: "24px" }}>
-                <div className="ai-icon">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83" />
-                  </svg>
-                </div>
-                <div>
-                  <h4 className="font-semibold text-sm mb-1" style={{ color: "var(--ai-core)" }}>
-                    {data.insight.title || "Sales Stream Active"}
-                  </h4>
-                  <p className="text-sm text-dim">
-                    {data.insight.description || "Omnichannel sales pipeline connected."}{" "}
-                    <Link href="/?context=Sales" style={{ color: "var(--ai-core)", textDecoration: "underline" }}>
-                      Run Win Probability Prediction
-                    </Link>
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {/* KPI Cards */}
-            <div className="kpi-grid" style={{ marginBottom: "32px" }}>
-              {(data.kpis || []).map((kpi, i) => (
-                <div key={i} className="kpi-card">
-                  <div className="kpi-label">{kpi.label}</div>
-                  <div className="kpi-val">{kpi.value}</div>
-                  <div className={`kpi-delta ${kpi.trend}`}>{kpi.delta}</div>
-                </div>
-              ))}
-            </div>
-
-            {/* Filter Toolbar */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
-              <div style={{ display: "flex", gap: "8px" }}>
-                {["all", "discovery", "proposal", "negotiation", "closed-won"].map((st) => (
-                  <button
-                    key={st}
-                    onClick={() => {
-                      setStageFilter(st);
-                      setPage(1);
-                    }}
-                    style={{
-                      padding: "6px 12px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      fontWeight: 500,
-                      border: "1px solid " + (stageFilter === st ? "var(--accent)" : "var(--border)"),
-                      background: stageFilter === st ? "var(--accent)" : "var(--surface)",
-                      color: stageFilter === st ? "#ffffff" : "var(--text)",
-                      cursor: "pointer",
-                      textTransform: "capitalize",
-                    }}
-                  >
-                    {st.replace("-", " ")}
-                  </button>
-                ))}
-              </div>
-              <span className="text-xs text-dim">
-                {filteredOpportunities.length} deals in pipeline
-              </span>
-            </div>
-
-            {/* Empty State vs Opportunities Table */}
-            {filteredOpportunities.length === 0 ? (
-              <EmptyState
-                title="No sales opportunities found"
-                description={
-                  search || stageFilter !== "all"
-                    ? "No opportunities match your current filter criteria."
-                    : "Your sales pipeline is empty. Create a deal or sync with CRM connectors."
-                }
-                actionLabel={search || stageFilter !== "all" ? "Reset Filters" : "Create Opportunity"}
-                onAction={() => {
-                  setSearch("");
-                  setStageFilter("all");
-                }}
-                canPerformAction={true}
-              />
-            ) : (
-              <div className="table-wrapper">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Opportunity</th>
-                      <th>Account</th>
-                      <th>Deal Value</th>
-                      <th>Pipeline Stage</th>
-                      <th>Win Probability</th>
-                      {canManageSales && <th style={{ textAlign: "right" }}>Actions</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {paginatedOpportunities.map((opp, i) => (
-                      <tr key={i}>
-                        <td className="font-medium">{opp.name}</td>
-                        <td className="text-dim">{opp.account}</td>
-                        <td className="mono" style={{ fontWeight: 600 }}>{opp.value}</td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              opp.stage.toLowerCase().includes("won")
-                                ? "active"
-                                : opp.stage.toLowerCase().includes("discovery")
-                                ? "warning"
-                                : "ai"
-                            }`}
-                          >
-                            {opp.stage}
-                          </span>
-                        </td>
-                        <td>
-                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                            <div style={{ width: "48px", height: "6px", background: "var(--surface-2)", borderRadius: "3px", overflow: "hidden" }}>
-                              <div
-                                style={{
-                                  width: opp.probability,
-                                  height: "100%",
-                                  background: opp.stage.toLowerCase().includes("won") ? "var(--verified)" : "var(--ai-core)",
-                                }}
-                              />
-                            </div>
-                            <span className="mono text-xs">{opp.probability}</span>
-                          </div>
-                        </td>
-                        {canManageSales && (
-                          <td style={{ textAlign: "right" }}>
-                            <button
-                              className="btn btn-secondary"
-                              style={{ padding: "4px 8px", fontSize: "11px" }}
-                              onClick={() => {
-                                window.location.href = `/?context=Sales&query=Advance%20sales%20stage%20for%20opportunity%20${encodeURIComponent(opp.name)}`;
-                              }}
-                            >
-                              Advance
-                            </button>
-                          </td>
+    <Page title="Sales" subtitle="Customers and orders" actions={canEdit && (
+      <>
+        <Button onClick={() => setForm({ kind: "customer" })}>New customer</Button>
+        <Button primary onClick={() => { setLines([newLine()]); setForm({ kind: "order" }); }}>New order</Button>
+      </>
+    )}>
+      <Notice notice={notice} />
+      <Panel title="Orders">
+        <Loaded state={orders}>
+          {(list) => (
+            <>
+              <Table
+                empty="No orders yet."
+                head={["Number", "Customer", "Date", "Lines", "Total", "Status", ...(canEdit ? ["Actions"] : [])]}
+                rows={list.map((o) => ({
+                  key: o.id,
+                  cells: [
+                    <span key="n" className="mono">{o.order_number}</span>, customers.data?.find((c) => c.id === o.customer_id)?.name || "—", formatDate(o.order_date),
+                    <div key="l" className="text-xs">{o.lines.map((l) => <div key={l.id}>{quantity(l.quantity)} × {productName(l.product_id)}</div>)}</div>,
+                    money(o.lines.reduce((sum, l) => sum + Number(l.line_total), 0), o.currency), <Status key="s" value={o.status} />,
+                    ...(canEdit ? [
+                      <div key="x" style={{ display: "flex", gap: "6px" }}>
+                        {o.status === "draft" && <Button small disabled={busy} onClick={() => step(o, "confirm", "The order is confirmed.")}>Confirm</Button>}
+                        {["confirmed", "partially_shipped"].includes(o.status) && <Button small disabled={busy} onClick={() => setForm({ kind: "ship", order: o })}>Ship</Button>}
+                        {o.status === "shipped" && <Button small disabled={busy} onClick={() => step(o, "deliver", "The order is delivered.")}>Mark delivered</Button>}
+                        {["partially_shipped", "shipped", "delivered"].includes(o.status) && <Button small disabled={busy} onClick={() => setForm({ kind: "return", order: o })}>Return</Button>}
+                        {["draft", "confirmed"].includes(o.status) && (
+                          <Button small danger disabled={busy} onClick={() => { if (window.confirm(`Cancel order ${o.order_number}?`)) step(o, "cancel", "The order is cancelled."); }}>Cancel</Button>
                         )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                {/* Pagination Controls */}
-                <Pagination
-                  currentPage={page}
-                  totalItems={filteredOpportunities.length}
-                  pageSize={pageSize}
-                  onPageChange={setPage}
-                  onPageSizeChange={(newSize) => {
-                    setPageSize(newSize);
-                    setPage(1);
-                  }}
-                />
-              </div>
+                      </div>,
+                    ] : []),
+                  ],
+                }))}
+              />
+              <Latest count={list.length} />
+            </>
+          )}
+        </Loaded>
+      </Panel>
+      <Panel title="Customers">
+        <Loaded state={customers}>
+          {(list) => (
+            <Table
+              empty="No customers yet."
+              head={["Name", "Email", "Phone", "Currency", ...(canEdit ? ["Actions"] : [])]}
+              rows={list.map((c) => ({
+                key: c.id,
+                cells: [
+                  `${c.name}${c.is_active === 0 ? " (archived)" : ""}`,
+                  c.email || "—",
+                  c.phone || "—",
+                  c.currency,
+                  ...(canEdit ? [
+                    <div key="a" style={{ display: "flex", gap: "6px" }}>
+                      <Button small disabled={busy} onClick={() => setForm({ kind: "edit_customer", customer: c })}>Edit</Button>
+                      {c.is_active !== 0 && <Button small danger disabled={busy} onClick={() => {
+                        if (window.confirm(`Archive customer ${c.name}?`)) change(() => apiClient.post(`/api/v1/sales/customers/${c.id}/archive`), "The customer was archived.");
+                      }}>Archive</Button>}
+                    </div>,
+                  ] : []),
+                ],
+              }))}
+            />
+          )}
+        </Loaded>
+      </Panel>
+      {form && (
+        <Modal
+          wide={form.kind === "order"}
+          title={
+            form.kind === "customer"
+              ? "New customer"
+              : form.kind === "edit_customer"
+                ? `Edit ${form.customer.name}`
+                : form.kind === "order"
+                  ? "New order"
+                  : form.kind === "return"
+                    ? `Return for ${form.order.order_number}`
+                    : `Ship ${form.order.order_number}`
+          }
+          onClose={() => setForm(null)}
+        >
+          <form onSubmit={save} style={formStyle}>
+            {form.kind === "customer" && (
+              <>
+                <Labeled label="Name"><input name="name" required maxLength={255} style={inputStyle} /></Labeled>
+                <Labeled label="Email (optional)"><input name="email" type="email" style={inputStyle} /></Labeled>
+                <Labeled label="Phone (optional)"><input name="phone" maxLength={50} style={inputStyle} /></Labeled>
+                <Labeled label="Billing address (optional)"><textarea name="billing_address" rows={2} style={inputStyle} /></Labeled>
+                <Labeled label="Currency"><input name="currency" required pattern="[A-Z]{3}" defaultValue="USD" style={inputStyle} /></Labeled>
+              </>
             )}
-          </>
-        )}
-      </div>
-    </main>
+            {form.kind === "edit_customer" && (
+              <>
+                <Labeled label="Name"><input name="name" required maxLength={255} defaultValue={form.customer.name} style={inputStyle} /></Labeled>
+                <Labeled label="Email (optional)"><input name="email" type="email" defaultValue={form.customer.email || ""} style={inputStyle} /></Labeled>
+                <Labeled label="Phone (optional)"><input name="phone" maxLength={50} defaultValue={form.customer.phone || ""} style={inputStyle} /></Labeled>
+                <Labeled label="Currency"><input name="currency" required pattern="[A-Z]{3}" defaultValue={form.customer.currency} style={inputStyle} /></Labeled>
+              </>
+            )}
+            {form.kind === "order" && (
+              <>
+                <Labeled label="Number"><input name="order_number" required maxLength={100} style={inputStyle} /></Labeled>
+                <Labeled label="Customer"><select name="customer_id" required style={inputStyle}><option value="">Choose...</option>{customers.data?.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.currency})</option>)}</select></Labeled>
+                <Labeled label="Date"><input name="order_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+                <OrderLines lines={lines} setLines={setLines} products={products.data || []} priceField="unit_price" />
+              </>
+            )}
+            {form.kind === "ship" && (
+              <>
+                <Labeled label="From warehouse" hint="Enter quantities to ship now (supports partial shipments).">
+                  <select name="warehouse_id" required style={inputStyle}>{warehouses.data?.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select>
+                </Labeled>
+                {form.order.lines.map((l) => {
+                  const shipped = Number(l.quantity_shipped || 0);
+                  const remaining = Math.max(0, Number(l.quantity) - shipped);
+                  return (
+                    <Labeled key={l.id} label={productName(l.product_id)} hint={`${quantity(shipped)} shipped of ${quantity(l.quantity)} (${quantity(remaining)} remaining).`}>
+                      <input name={`line-${l.id}`} type="number" min="0" max={remaining} step="any" required defaultValue={remaining} style={inputStyle} />
+                    </Labeled>
+                  );
+                })}
+              </>
+            )}
+            {form.kind === "return" && (
+              <>
+                <Labeled label="To warehouse"><select name="warehouse_id" required style={inputStyle}>{warehouses.data?.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select></Labeled>
+                <Labeled label="Return number"><input name="return_number" required maxLength={50} style={inputStyle} /></Labeled>
+                <Labeled label="Return date"><input name="return_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+                <Labeled label="Reason (optional)"><input name="reason" style={inputStyle} /></Labeled>
+                {form.order.lines.map((l) => {
+                  const shipped = Number(l.quantity_shipped || 0);
+                  return (
+                    <Labeled key={l.id} label={productName(l.product_id)} hint={`${quantity(shipped)} shipped.`}>
+                      <input name={`line-${l.id}`} type="number" min="0" max={shipped} step="any" required defaultValue="0" style={inputStyle} />
+                    </Labeled>
+                  );
+                })}
+              </>
+            )}
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>{form.kind === "ship" ? "Ship" : "Save"}</Button>
+          </form>
+        </Modal>
+      )}
+    </Page>
   );
 }

@@ -6,7 +6,7 @@ from unittest.mock import patch, MagicMock, AsyncMock
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy import select
 
-from tests.conftest import ASYNC_TEST_DB_URL
+from tests.conftest import ASYNC_TEST_DB_URL, member_token
 from packages.database.tenant_context import set_tenant_context
 from packages.database.models import (
     Organization, User, Agent, Workflow, WorkflowExecution, Integration, IntegrationConnection, AuditEvent
@@ -23,7 +23,6 @@ from apps.worker.tasks.notifications import (
 from apps.worker.tasks.agents import (
     execute_agent_task,
     train_agent_task,
-    update_agent_knowledge_task,
     optimize_agent_performance_task,
 )
 from apps.worker.tasks.workflows import (
@@ -64,7 +63,7 @@ async def test_notifications_tasks():
         )
         user = User(
             id=user_id,
-            tenant_id=org_id,
+            organization_id=org_id,
             email=f"tester-{uuid4().hex[:4]}@example.com",
             first_name="Tester",
             last_name="Notifications",
@@ -96,6 +95,7 @@ async def test_notifications_tasks():
 
         # 2. Security Alerts Task
         alert_res = await send_alerts_task(
+            organization_id=str(org_id),
             alert_type="UNAUTHORIZED_ACCESS",
             recipient_ids=[str(user_id)],
             alert_data={"title": "Suspicious Login", "message": "Login from unknown IP"}
@@ -129,7 +129,7 @@ async def test_notifications_tasks():
             session.add_all([wf, wf_exec])
             await session.commit()
 
-        wf_notif_res = await send_workflow_notifications_task(workflow_execution_id=str(exec_id))
+        wf_notif_res = await send_workflow_notifications_task(organization_id=str(org_id), workflow_execution_id=str(exec_id))
         assert wf_notif_res["status"] == "completed"
         assert wf_notif_res["workflow_execution_id"] == str(exec_id)
 
@@ -160,7 +160,7 @@ async def test_notifications_tasks():
             session.add_all([agent, agent_run])
             await session.commit()
 
-        agent_notif_res = await send_agent_notifications_task(agent_execution_id=str(run_id))
+        agent_notif_res = await send_agent_notifications_task(organization_id=str(org_id), agent_execution_id=str(run_id))
         assert agent_notif_res["status"] == "completed"
         assert agent_notif_res["agent_execution_id"] == str(run_id)
 
@@ -187,7 +187,7 @@ async def test_agent_tasks():
         )
         user = User(
             id=user_id,
-            tenant_id=org_id,
+            organization_id=org_id,
             email=f"ai-user-{uuid4().hex[:4]}@example.com",
             first_name="AI",
             last_name="Engineer",
@@ -210,8 +210,10 @@ async def test_agent_tasks():
 
     # 1. Execute Agent Task
     exec_res = await execute_agent_task(
+        organization_id=str(org_id),
         agent_id=str(agent_id),
         user_id=str(user_id),
+        user_role="admin",
         input_data={"prompt": "Review warehouse safety stock levels"}
     )
     assert exec_res["status"] == "completed"
@@ -220,6 +222,7 @@ async def test_agent_tasks():
 
     # 2. Train Agent Task
     train_res = await train_agent_task(
+        organization_id=str(org_id),
         agent_id=str(agent_id),
         training_data={
             "system_prompt": "You are an expert supply chain analyst prioritizing low stock alerts.",
@@ -229,18 +232,9 @@ async def test_agent_tasks():
     assert train_res["status"] == "completed"
     assert "system_prompt" in train_res["updated_config_keys"]
 
-    # 3. Update Agent Knowledge Task
-    know_res = await update_agent_knowledge_task(
-        agent_id=str(agent_id),
-        knowledge_updates=[
-            {"id": f"doc-{uuid4()}", "content": "Warehouse A minimum reorder point is 500 units.", "department": "logistics"}
-        ]
-    )
-    assert know_res["status"] == "completed"
-    assert know_res["documents_indexed"] == 1
-
-    # 4. Optimize Agent Performance Task
+    # 3. Optimize Agent Performance Task
     opt_res = await optimize_agent_performance_task(
+        organization_id=str(org_id),
         agent_id=str(agent_id),
         performance_metrics={"high_latency": True, "hallucination_detected": True}
     )
@@ -272,7 +266,7 @@ async def test_workflow_tasks():
         )
         user = User(
             id=user_id,
-            tenant_id=org_id,
+            organization_id=org_id,
             email=f"wf-user-{uuid4().hex[:4]}@example.com",
             first_name="Operations",
             last_name="Lead",
@@ -302,6 +296,7 @@ async def test_workflow_tasks():
 
     # 1. Execute Inventory Workflow
     inv_exec_res = await execute_workflow_task(
+        organization_id=str(org_id),
         workflow_id=str(wf_inv_id),
         user_id=str(user_id),
         input_data={"sku": "SKU-ALUM-8020"}
@@ -311,6 +306,7 @@ async def test_workflow_tasks():
 
     # 2. Execute Finance Workflow
     fin_exec_res = await execute_workflow_task(
+        organization_id=str(org_id),
         workflow_id=str(wf_fin_id),
         user_id=str(user_id),
         input_data={}
@@ -321,6 +317,7 @@ async def test_workflow_tasks():
 
     # 3. Schedule Workflow Task
     sched_res = await schedule_workflow_task(
+        organization_id=str(org_id),
         workflow_id=str(wf_inv_id),
         schedule_config={"cron": "0 8 * * 1-5", "timezone": "UTC"}
     )
@@ -379,12 +376,12 @@ async def test_connector_tasks():
         mock_sync.return_value = {"records_synced": 42, "status": "completed"}
 
         # 1. Verify Connection Task
-        verify_res = await verify_connection_task(connection_id=str(conn_id))
+        verify_res = await verify_connection_task(organization_id=str(org_id), connection_id=str(conn_id))
         assert verify_res["status"] == "success"
         assert verify_res["connection_id"] == str(conn_id)
 
         # 2. Sync Data Task
-        sync_res = await sync_data_task(connection_id=str(conn_id))
+        sync_res = await sync_data_task(organization_id=str(org_id), connection_id=str(conn_id))
         assert sync_res["status"] == "success"
         assert sync_res["connection_id"] == str(conn_id)
         assert sync_res["sync_result"]["records_synced"] == 42
@@ -395,6 +392,9 @@ async def test_connector_tasks():
 @pytest.mark.asyncio
 async def test_data_and_cleanup_tasks(tmp_path):
     """Verifies system metrics generation with psutil and cleanup file/log retention."""
+    org_id = uuid4()
+    await member_token(uuid4(), org_id, "viewer")
+
     # 1. Real psutil system metrics
     sys_metrics = get_real_system_metrics()
     assert "cpu_usage_pct" in sys_metrics
@@ -403,7 +403,7 @@ async def test_data_and_cleanup_tasks(tmp_path):
     assert isinstance(sys_metrics["cpu_usage_pct"], (int, float))
 
     # 2. Database Analytics & Telemetry Generation Task
-    data_metrics_res = await generate_system_metrics_task(days=7, include_realtime=True)
+    data_metrics_res = await generate_system_metrics_task(organization_id=str(org_id), days=7, include_realtime=True)
     assert data_metrics_res["status"] == "completed"
     assert "overview" in data_metrics_res
     assert "system_telemetry" in data_metrics_res

@@ -1,0 +1,8 @@
+# Test and quality tooling (not installed in production images).
+-c requirements.lock
+pytest==9.1.1
+pytest-asyncio==1.4.0
+pytest-cov>=6.0.0
+ruff==0.16.8
+bandit>=1.8.0
+pip-audit>=2.8.0

@@ -3,13 +3,13 @@ Text-to-Speech (TTS) API routes.
 Streams real-time neural voice audio for ERP agent reasoning and conversational outputs.
 """
 
-from fastapi import APIRouter, Depends, Query, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from typing import Optional, List, Dict, Any
+from typing import Optional
 
-from packages.ai.tts_service import tts_service, VOICE_CATALOG
-from packages.auth.dependencies import OptionalCurrentUser
+from packages.ai.tts_service import tts_service
+from packages.auth.dependencies import CurrentUser
 
 router = APIRouter(prefix="/tts", tags=["Text-to-Speech (TTS)"])
 
@@ -31,39 +31,10 @@ async def list_voices():
     }
 
 
-@router.get("/speak")
-async def speak_get(
-    text: str = Query(..., min_length=1, max_length=5000, description="Text to speak"),
-    voice: Optional[str] = Query(None, description="Voice identifier"),
-    rate: Optional[str] = Query("+0%", description="Speed adjustment"),
-    current_user: OptionalCurrentUser = None,
-):
-    """
-    Synthesizes and streams audio/mpeg speech from query parameters.
-    Suitable for direct audio HTML <audio src="..."> tags.
-    """
-    clean_text = tts_service.sanitize_text(text)
-    if not clean_text:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Provided text does not contain vocalizable content."
-        )
-
-    return StreamingResponse(
-        tts_service.stream_speech(text=clean_text, voice=voice, rate=rate or "+0%"),
-        media_type="audio/mpeg",
-        headers={
-            "Content-Disposition": "inline; filename=speech.mp3",
-            "Cache-Control": "public, max-age=3600",
-            "X-Content-Type-Options": "nosniff",
-        }
-    )
-
-
 @router.post("/speak")
 async def speak_post(
     req: TTSRequest,
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
 ):
     """
     Synthesizes and streams audio/mpeg speech from JSON payload.

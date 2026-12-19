@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
-import { apiClient } from "@/lib/api-client";
+import { apiClient, getCsrfToken } from "@/lib/api-client";
 import { AmbientVoiceStudio } from "@/components/AmbientVoiceStudio";
 import { ErrorState } from "@/components/ErrorState";
 
@@ -29,7 +29,7 @@ function AICommandCenterContent() {
     }
   }, [searchParams]);
 
-  const playTTS = (text: string, idx: number) => {
+  const playTTS = async (text: string, idx: number) => {
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current = null;
@@ -40,12 +40,35 @@ function AICommandCenterContent() {
     }
     setPlayingIdx(idx);
     const cleanText = text.replace(/\[\^[0-9]+\]/g, "").slice(0, 500);
-    const audioUrl = `/api/v1/tts/speak?text=${encodeURIComponent(cleanText)}`;
-    const audio = new Audio(audioUrl);
-    audioRef.current = audio;
-    audio.play().catch(() => setPlayingIdx(null));
-    audio.onended = () => setPlayingIdx(null);
-    audio.onerror = () => setPlayingIdx(null);
+    try {
+      const csrf = getCsrfToken();
+      const res = await fetch("/api/v1/tts/speak", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+        },
+        body: JSON.stringify({ text: cleanText }),
+      });
+      if (!res.ok) {
+        setPlayingIdx(null);
+        return;
+      }
+      const blob = await res.blob();
+      const audioUrl = URL.createObjectURL(blob);
+      const audio = new Audio(audioUrl);
+      audioRef.current = audio;
+      const cleanup = () => {
+        URL.revokeObjectURL(audioUrl);
+        setPlayingIdx(null);
+      };
+      audio.onended = cleanup;
+      audio.onerror = cleanup;
+      audio.play().catch(cleanup);
+    } catch {
+      setPlayingIdx(null);
+    }
   };
 
   useEffect(() => {
@@ -243,15 +266,24 @@ function AICommandCenterContent() {
                                   <button 
                                     className="btn btn-secondary text-xs" 
                                     onClick={() => {
-                                      const csvContent = "data:text/csv;charset=utf-8," 
-                                        + [msg.data.table.columns.join(","), ...msg.data.table.rows.map((e: string[]) => e.map(x => `"${x}"`).join(","))].join("\n");
-                                      const encodedUri = encodeURI(csvContent);
+                                      const csvCell = (val: unknown) => {
+                                        const rawVal = val == null ? "" : String(val);
+                                        const safe = /^[=+\-@\t\r]/.test(rawVal) ? `'${rawVal}` : rawVal;
+                                        return `"${safe.replace(/"/g, '""')}"`;
+                                      };
+                                      const csvBody = [
+                                        msg.data.table.columns.map(csvCell).join(","),
+                                        ...msg.data.table.rows.map((e: string[]) => e.map(csvCell).join(",")),
+                                      ].join("\n");
+                                      const blob = new Blob([csvBody], { type: "text/csv;charset=utf-8;" });
+                                      const url = URL.createObjectURL(blob);
                                       const link = document.createElement("a");
-                                      link.setAttribute("href", encodedUri);
+                                      link.setAttribute("href", url);
                                       link.setAttribute("download", `${msg.data.agent_name.toLowerCase().replace(/\s+/g, '_')}_analysis.csv`);
                                       document.body.appendChild(link);
                                       link.click();
                                       document.body.removeChild(link);
+                                      URL.revokeObjectURL(url);
                                     }}
                                   >
                                     ⬇ Export CSV
@@ -386,10 +418,6 @@ function AICommandCenterContent() {
               />
               
               <div style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', display: 'flex', gap: '8px', alignItems: 'center' }}>
-                <button onClick={() => alert("Opening file picker...")} type="button" className="btn" style={{ background: 'transparent', padding: '6px', color: 'var(--text-dim)', border: 'none', cursor: 'pointer' }} title="Attach file">
-                  {/* Paperclip */}
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>
-                </button>
                 
                 {/* ChatGPT-Style Blue Circular Waveform Voice Mode Button */}
                 <button 

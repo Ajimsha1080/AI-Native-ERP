@@ -5,7 +5,7 @@ Wraps the 10-stage Enterprise RAG Pipeline (packages.rag.pipeline)
 to provide backward-compatible interfaces for agent runtime and chat services.
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from packages.rag.pipeline import rag_engine, AdvancedRAGEngine, RAGResponse, RetrievedChunk
@@ -46,9 +46,9 @@ class GroundedRAGResult(BaseModel):
 class HybridRAGEngine:
     """Enterprise Hybrid RAG Engine integrating the 10-stage architecture."""
 
-    def __init__(self, groundedness_threshold: float = 0.50):
+    def __init__(self, groundedness_threshold: float = 0.50, pipeline: Optional[AdvancedRAGEngine] = None):
         self.groundedness_threshold = groundedness_threshold
-        self.pipeline: AdvancedRAGEngine = rag_engine
+        self.pipeline: AdvancedRAGEngine = pipeline or rag_engine
         self.bm25 = self.pipeline.bm25
         self.embedding = embedding_service
         self.reranker = reranking_service
@@ -136,7 +136,8 @@ class HybridRAGEngine:
         chat_history: Optional[List[Dict[str, str]]] = None,
         scope: Optional[str] = None,
         top_k: int = 5,
-        organization_id: Optional[Any] = None
+        organization_id: Optional[Any] = None,
+        allowed_departments: Optional[Collection[str]] = None,
     ) -> GroundedRAGResult:
         """
         Full Execution through the unified 10-stage RAG Pipeline.
@@ -148,7 +149,8 @@ class HybridRAGEngine:
             top_k=top_k,
             tenant_id=tenant_str,
             chat_history=chat_history,
-            groundedness_threshold=self.groundedness_threshold
+            groundedness_threshold=self.groundedness_threshold,
+            allowed_departments=allowed_departments,
         )
 
         # Map response status

@@ -9,12 +9,14 @@ Invoice querying, Customer sync, and Purchase Order management via httpx.
 import asyncio
 import base64
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
 
-from packages.connectors.base import BaseConnector
+from packages.connectors.base import BaseConnector, retry_delay
+from packages.security.outbound import public_http_client
 
 logger = logging.getLogger("connectors.quickbooks")
 
@@ -54,7 +56,9 @@ class QuickBooksConnector(BaseConnector):
     ):
         super().__init__(tenant_id, organization_id, credentials)
         
-        self.realm_id = str(credentials.get("realm_id") or credentials.get("company_id") or "sandbox_company_01")
+        self.realm_id = str(credentials.get("realm_id") or credentials.get("company_id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", self.realm_id):
+            raise QuickBooksAuthError("A valid QuickBooks realm_id (company id) is required.")
         self.client_id = credentials.get("client_id", "")
         self.client_secret = credentials.get("client_secret", "")
         self.access_token = credentials.get("access_token", "")
@@ -66,7 +70,7 @@ class QuickBooksConnector(BaseConnector):
         
         self.base_url = self.SANDBOX_BASE_URL if self.is_sandbox else self.PRODUCTION_BASE_URL
         self._custom_client = client is not None
-        self.client = client or httpx.AsyncClient(timeout=30.0)
+        self.client = client or public_http_client()
         self._lock = asyncio.Lock()
 
     def _get_headers(self) -> Dict[str, str]:
@@ -140,7 +144,7 @@ class QuickBooksConnector(BaseConnector):
 
             # Handle rate limiting (429) or transient 5xx server errors
             if response.status_code in (429, 500, 502, 503, 504) and attempt <= self.max_retries:
-                retry_after = float(response.headers.get("Retry-After", self.backoff_factor * (2 ** (attempt - 1))))
+                retry_after = retry_delay(response, self.backoff_factor * (2 ** (attempt - 1)))
                 logger.warning(f"QuickBooks API returned {response.status_code}. Retrying in {retry_after:.2f}s...")
                 await asyncio.sleep(retry_after)
                 return await self._request_with_retry(method, url, params=params, json_data=json_data, attempt=attempt + 1)
@@ -172,12 +176,7 @@ class QuickBooksConnector(BaseConnector):
         if response.status_code == 200:
             data = response.json()
             company_name = data.get("CompanyInfo", {}).get("CompanyName", "QuickBooks Sandbox Company")
-            latency = 12.0
-            try:
-                if hasattr(response, "_elapsed") and response._elapsed is not None:
-                    latency = round(response.elapsed.total_seconds() * 1000, 2)
-            except Exception:
-                pass
+            latency = round(response.elapsed.total_seconds() * 1000, 2) if hasattr(response, "_elapsed") else None
 
             return {
                 "status": "Healthy",
@@ -362,6 +361,7 @@ class QuickBooksConnector(BaseConnector):
             "provider": "QuickBooks Online",
             "invoices_synced": len(invoices),
             "customers_synced": len(customers),
+            "records_processed": len(invoices) + len(customers),
             "synced_at": datetime.now(timezone.utc).isoformat()
         }
 

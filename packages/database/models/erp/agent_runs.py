@@ -41,6 +41,8 @@ class AgentRun(Base):
     prompt = Column(Text, nullable=False)
     status = Column(String(50), nullable=False, default="running")
     response = Column(Text, nullable=True)
+    # Chat conversation this run belongs to; chosen by the client, so always read it with user_id
+    session_id = Column(String(100), nullable=True)
 
     # Metrics & Cost Tracking
     token_input = Column(Integer, nullable=False, default=0)
@@ -51,6 +53,8 @@ class AgentRun(Base):
     # Relationships
     tool_executions = relationship("ToolExecution", back_populates="run", cascade="all, delete-orphan")
     pending_approvals = relationship("PendingApproval", back_populates="run", cascade="all, delete-orphan")
+
+    __table_args__ = (Index("ix_agent_run_conversation", "user_id", "session_id", "created_at"),)
 
 
 class ToolExecution(Base):

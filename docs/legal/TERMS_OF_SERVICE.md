@@ -51,12 +51,12 @@ These Terms of Service ("Terms") constitute a legally binding agreement between 
 
 4.2. **Data Portability (GDPR Article 20)**: Customer may export tenant data in structured JSON format at any time via `/api/v1/organizations/{id}/export` or `/api/v1/users/me/export`.
 
-4.3. **Right to Erasure (GDPR Article 17)**: Users may request permanent account deletion and personal identifying information (PII) anonymization via `/api/v1/users/me`.
+4.3. **Right to Erasure (GDPR Article 17)**: Users may request personal account anonymization via `/api/v1/users/me`. Organization Owners may close a workspace via `/api/v1/compliance/delete-account` or `DELETE /api/v1/organizations/{id}`, which revokes access immediately and permanently erases organization data after 30 days.
 
 ---
 
 ## 5. Warranties & Limitation of Liability
 
-5.1. **Service Level Agreement (SLA)**: Enterprise subscriptions include a 99.9% uptime commitment, excluding scheduled maintenance.
+5.1. **Service Level Agreement (SLA)**: [LEGAL REVIEW REQUIRED: Define target availability and support terms; no uptime percentage guarantee is currently offered.]
 
 5.2. **Limitation of Liability**: To the maximum extent permitted by law, Company's total liability arising out of or related to these Terms will not exceed the total fees paid by Customer during the twelve (12) months preceding the incident.

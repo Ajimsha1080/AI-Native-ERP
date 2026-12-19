@@ -1,19 +1,28 @@
 """
-LangGraph Specialist agents and Supervisor router.
+Fixed replies from ERP data for servers without a language model.
+
+With a model, packages.agents.assistant answers instead.
 """
 
-from typing import Dict, Any, List
-import time
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+import re
+from typing import Any, Dict
+
+from langchain_core.messages import AIMessage
 
 from packages.agents.graph.state import ERPAgentState
-from packages.agents.approval_manager import ApprovalManager
 from packages.agents.graph.tools.erp_tools import (
-    tool_list_products, tool_check_stock, tool_adjust_stock,
-    tool_list_customers, tool_list_invoices,
-    tool_list_vendors,
-    tool_list_accounts, tool_create_journal_entry,
+    tool_get_inventory, tool_list_accounts, tool_list_customers, tool_list_products,
+    tool_list_vendors, tool_pending_invoices, tool_revenue_summary,
 )
+
+
+# First match wins: "purchase orders" must not count as (sales) orders
+ROUTES = [
+    ("purchasing_agent", "purchas(?:e|es|ing)|pos?|vendors?|suppliers?|procurement"),
+    ("inventory_agent", "stock|inventory|products?|warehouses?|skus?"),
+    ("sales_agent", "sales|customers?|invoices?|orders?|revenue"),
+    ("finance_agent", "accounts?|journals?|financ(?:e|es|ial)|ledger|balances?|profit"),
+]
 
 
 class SupervisorAgent:
@@ -23,17 +32,10 @@ class SupervisorAgent:
         """Routes user intent to the appropriate specialist agent."""
         messages = state["messages"]
         last_message = messages[-1].content.lower() if messages else ""
-
-        if any(w in last_message for w in ["stock", "inventory", "product", "warehouse"]):
-            return {"next_agent": "inventory_agent"}
-        elif any(w in last_message for w in ["sales", "customer", "invoice", "order"]):
-            return {"next_agent": "sales_agent"}
-        elif any(w in last_message for w in ["purchase", "po", "vendor", "supplier"]):
-            return {"next_agent": "purchasing_agent"}
-        elif any(w in last_message for w in ["account", "journal", "finance", "ledger", "balance"]):
-            return {"next_agent": "finance_agent"}
-        else:
-            return {"next_agent": "general_agent"}
+        for agent, words in ROUTES:
+            if re.search(rf"\b(?:{words})\b", last_message):
+                return {"next_agent": agent}
+        return {"next_agent": "general_agent"}
 
 
 class SpecialistAgents:
@@ -47,11 +49,13 @@ class SpecialistAgents:
         if "list" in content or "show" in content or "product" in content:
             products = await tool_list_products(org_id)
             response_text = f"Retrieved {len(products)} products: " + ", ".join(f"{p['name']} (${p['unit_price']})" for p in products[:5])
-            return {"messages": [AIMessage(content=response_text)], "total_tokens": 120}
+            return {"messages": [AIMessage(content=response_text)]}
         else:
-            levels = await tool_check_stock(org_id)
-            response_text = f"Stock checked across {len(levels)} product-warehouse records."
-            return {"messages": [AIMessage(content=response_text)], "total_tokens": 100}
+            levels = await tool_get_inventory(org_id)
+            response_text = f"{len(levels)} stock records. " + "; ".join(
+                f"{r['sku']} {r['name']}: {r['quantity']:g} in {r['warehouse']}" for r in levels[:10]
+            )
+            return {"messages": [AIMessage(content=response_text)]}
 
     @staticmethod
     async def sales_agent(state: ERPAgentState) -> Dict[str, Any]:
@@ -60,31 +64,34 @@ class SpecialistAgents:
         content = messages[-1].content.lower()
 
         if "invoice" in content:
-            invoices = await tool_list_invoices(org_id)
-            response_text = f"Found {len(invoices)} invoices in the system."
-            return {"messages": [AIMessage(content=response_text)], "total_tokens": 110}
+            summary = (await tool_revenue_summary(org_id))["by_currency"]
+            pending = await tool_pending_invoices(org_id)
+            response_text = f"{len(pending)} invoices are awaiting payment. " + " ".join(
+                f"{c['currency']}: {c['invoiced']:,.2f} invoiced, {c['outstanding']:,.2f} outstanding."
+                for c in summary
+            )
+            return {"messages": [AIMessage(content=response_text)]}
         else:
             customers = await tool_list_customers(org_id)
             response_text = f"Found {len(customers)} active customer accounts."
-            return {"messages": [AIMessage(content=response_text)], "total_tokens": 95}
+            return {"messages": [AIMessage(content=response_text)]}
 
     @staticmethod
     async def purchasing_agent(state: ERPAgentState) -> Dict[str, Any]:
         org_id = state["organization_id"]
         vendors = await tool_list_vendors(org_id)
         response_text = f"Found {len(vendors)} registered suppliers."
-        return {"messages": [AIMessage(content=response_text)], "total_tokens": 90}
+        return {"messages": [AIMessage(content=response_text)]}
 
     @staticmethod
     async def finance_agent(state: ERPAgentState) -> Dict[str, Any]:
         org_id = state["organization_id"]
         accounts = await tool_list_accounts(org_id)
         response_text = f"Chart of Accounts contains {len(accounts)} configured accounts."
-        return {"messages": [AIMessage(content=response_text)], "total_tokens": 130}
+        return {"messages": [AIMessage(content=response_text)]}
 
     @staticmethod
     async def general_agent(state: ERPAgentState) -> Dict[str, Any]:
         return {
             "messages": [AIMessage(content="I am the ERP Master Agent. I can assist with Inventory, Sales, Purchasing, and Accounting queries.")],
-            "total_tokens": 50,
         }

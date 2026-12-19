@@ -72,7 +72,7 @@ export default function PrivacyPolicyPage() {
             <ul style={{ color: "var(--text-secondary)", paddingLeft: "20px", display: "flex", flexDirection: "column", gap: "8px" }}>
               <li><strong>Right of Access (Art. 15):</strong> Request a full machine-readable copy of your tenant data via <code>GET /api/v1/compliance/export</code>.</li>
               <li><strong>Right to Rectification (Art. 16):</strong> Modify inaccurate profile or business records directly through the ERP settings.</li>
-              <li><strong>Right to Erasure / &ldquo;Right to be Forgotten&rdquo; (Art. 17):</strong> Authorize complete deletion of your personal records and organization via <code>POST /api/v1/compliance/delete-account</code>.</li>
+              <li><strong>Right to Erasure / &ldquo;Right to be Forgotten&rdquo; (Art. 17):</strong> Close your workspace via <code>POST /api/v1/compliance/delete-account</code> or <code>DELETE /api/v1/organizations/{"{id}"}</code> (access is revoked immediately and organization data is permanently erased after 30 days), or anonymize your personal account via <code>DELETE /api/v1/users/me</code>.</li>
               <li><strong>Right to Data Portability (Art. 20):</strong> Export audit events and operational records in JSON and CSV formats.</li>
             </ul>
           </section>
@@ -83,7 +83,7 @@ export default function PrivacyPolicyPage() {
             </h2>
             <p style={{ color: "var(--text-secondary)" }}>
               We enforce multi-tenant isolation through PostgreSQL Row-Level Security (RLS) policies, session token-bucket rate limiting,
-              HTTP-only secure cookies with Strict SameSite policy, and end-to-end cryptographic hashing of sensitive secrets.
+              HTTP-only secure cookies with SameSite=Lax and CSRF token protection, and cryptographic hashing/encryption of sensitive secrets.
             </p>
           </section>
 

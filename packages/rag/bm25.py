@@ -5,8 +5,10 @@ Provides token-level keyword retrieval for Hybrid Search and RRF fusion.
 
 import math
 import re
-from typing import List, Dict, Any, Tuple
+from typing import Any, Collection, Dict, List, Optional, Tuple
 from collections import Counter
+
+from packages.rag.access import is_visible
 
 
 class BM25Retriever:
@@ -63,7 +65,8 @@ class BM25Retriever:
         query: str,
         top_k: int = 10,
         scope: Optional[str] = None,
-        tenant_id: Optional[str] = None
+        tenant_id: Optional[str] = None,
+        allowed_departments: Optional[Collection[str]] = None,
     ) -> List[Tuple[Dict[str, Any], float]]:
         """
         Searches the indexed corpus using BM25 and returns top-k matching documents with BM25 scores,
@@ -89,9 +92,8 @@ class BM25Retriever:
 
             # Scope / Departmental filtering
             doc_dept = (doc.get("department") or meta.get("department") or "global").lower()
-            if scope and scope.lower() not in ["global", "all"]:
-                if doc_dept != "global" and doc_dept != scope.lower():
-                    continue
+            if not is_visible(doc_dept, scope, allowed_departments):
+                continue
 
             doc_len = self.doc_lens[i]
             score = 0.0

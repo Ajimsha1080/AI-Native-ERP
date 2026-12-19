@@ -16,7 +16,7 @@ from alembic import command
 from packages.database.models.base import Base
 import packages.database.models  # load all models
 from packages.database.core import get_rls_tables
-from tests.conftest import TEST_DB_URL
+from tests.conftest import ASYNC_TEST_DB_URL
 
 
 @pytest.mark.asyncio
@@ -26,11 +26,7 @@ async def test_alembic_upgrade_head_on_empty_db_matches_models():
     and asserts that all 68 model tables and RLS policies are created properly.
     """
     # Base admin connection
-    sync_url = TEST_DB_URL
-    if sync_url.startswith("postgresql+asyncpg://"):
-        sync_url = sync_url.replace("postgresql+asyncpg://", "postgresql://")
-    elif sync_url.startswith("postgres+asyncpg://"):
-        sync_url = sync_url.replace("postgres+asyncpg://", "postgresql://")
+    sync_url = ASYNC_TEST_DB_URL.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
 
     # Connect to default postgres DB to create a temporary clean DB
     admin_engine = create_engine(sync_url, isolation_level="AUTOCOMMIT")

@@ -10,65 +10,90 @@ Enforces:
 - Comprehensive audit logging for propose, approve, reject, and execute.
 """
 
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Any, Dict, Optional
 from uuid import UUID, uuid4
 from decimal import Decimal
 from datetime import datetime, timezone, date
 import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from fastapi import HTTPException, status
 
 from packages.database.models import (
-    Action, ActionType, ActionStatus, Approval, User, AuditEvent, AuditEventType
+    Action, ActionType, ActionStatus, Approval, AuditEvent, AuditEventType
 )
-from packages.database.models.erp.inventory import MovementType
-from packages.erp.services.inventory_service import InventoryService
-from packages.erp.services.sales_service import SalesService
-from packages.erp.services.purchasing_service import PurchasingService
-from packages.erp.services.accounting_service import AccountingService
+from packages.database.models.base import utc_now
+from packages.database.models.erp.inventory import MovementType, Product
+from packages.database.models.erp.purchasing import POStatus
+from packages.database.models.organization import Organization
+from packages.erp.repositories.accounting_repo import AccountingRepository
+from packages.erp.repositories.inventory_repo import InsufficientStockError, InventoryRepository
+from packages.erp.repositories.purchasing_repo import PurchasingRepository
+from packages.erp.repositories.sales_repo import SalesRepository
+from packages.erp.services.inventory_service import post_adjustment
+from packages.erp.validation import ErpValidationError, to_amount, to_uuid
 
 logger = logging.getLogger(__name__)
 
 APPROVAL_THRESHOLD_USD = Decimal("1000.00")
+ENTERED_BY_PERSON = "entered_by_person"
 ALLOWED_APPROVER_ROLES = {"manager", "admin", "owner", "superadmin"}
 
 
 def extract_tool_amount(tool_name: str, inputs: Dict[str, Any]) -> Decimal:
-    """Extracts numeric financial impact directly from structured tool arguments."""
-    try:
-        if tool_name in ["record_payment", "payment", "process_payment"]:
-            return Decimal(str(inputs.get("amount", 0.0) or 0.0))
+    """
+    Financial impact of a tool call, from its structured arguments.
 
-        if tool_name in ["create_purchase_order", "purchase_order"]:
-            lines = inputs.get("lines", [])
-            total = Decimal("0.0")
-            for l in lines:
-                qty = Decimal(str(l.get("quantity", 0)))
-                cost = Decimal(str(l.get("unit_cost", 0)))
-                total += qty * cost
-            return total
+    Raises ErpValidationError for unusable numbers: an amount that cannot be determined
+    must never be treated as a small one, because the amount decides how many approvals
+    are needed.
+    """
+    if tool_name in ("create_purchase_order", "purchase_order"):
+        return sum(
+            (
+                to_amount(l.get("quantity", 0), "Quantity", allow_zero=True)
+                * to_amount(l.get("unit_cost", 0), "Unit cost", allow_zero=True)
+                for l in inputs.get("lines") or []
+            ),
+            Decimal("0"),
+        )
+    if tool_name in ("create_journal_entry", "journal_entry"):
+        # In double entry, total impact is the sum of debits
+        return sum(
+            (to_amount(l.get("debit") or 0, "Debit", allow_zero=True) for l in inputs.get("lines") or []),
+            Decimal("0"),
+        )
+    if tool_name in ("adjust_stock", "stock_adjustment"):
+        delta = _parse_delta(inputs.get("delta") or 0)
+        return abs(delta) * to_amount(inputs.get("unit_cost") or 10, "Unit cost")
+    return to_amount(inputs.get("amount") or 0, "Amount", allow_zero=True)
 
-        if tool_name in ["create_journal_entry", "journal_entry"]:
-            lines = inputs.get("lines", [])
-            # In double entry, total impact is sum of debits
-            total_debits = sum(Decimal(str(l.get("debit", 0) or 0)) for l in lines)
-            return total_debits
 
-        if tool_name in ["adjust_stock", "stock_adjustment"]:
-            delta = abs(Decimal(str(inputs.get("delta", 0) or 0)))
-            unit_cost = Decimal(str(inputs.get("unit_cost", 10.0) or 10.0))
-            return delta * unit_cost
+def _parse_delta(value: Any) -> Decimal:
+    """A signed stock change."""
+    raw = str(value).strip()
+    amount = to_amount(raw[1:] if raw.startswith("-") else raw, "Stock change", allow_zero=True)
+    return -amount if raw.startswith("-") else amount
 
-        # Default fallback from explicit amount if provided
-        if "amount" in inputs:
-            return Decimal(str(inputs.get("amount", 0.0) or 0.0))
 
-        return Decimal("0.0")
-    except Exception as e:
-        logger.warning(f"Error computing tool amount for {tool_name}: {e}")
-        return Decimal("0.0")
+async def evaluate_action_amount(
+    session: AsyncSession, organization_id: UUID, tool_name: str, inputs: Dict[str, Any]
+) -> Decimal:
+    """Like extract_tool_amount, but values stock at its recorded cost rather than a claimed one."""
+    if tool_name == "adjust_stock" and inputs.get("product_id"):
+        cost = (
+            await session.execute(
+                select(Product.cost_price).where(
+                    Product.id == to_uuid(inputs["product_id"], "Product"),
+                    Product.organization_id == organization_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if cost is not None:
+            return abs(_parse_delta(inputs.get("delta") or 0)) * cost
+    return extract_tool_amount(tool_name, inputs)
 
 
 async def propose_state_changing_action(
@@ -80,12 +105,13 @@ async def propose_state_changing_action(
     requester_email: Optional[str] = None,
     description: Optional[str] = None,
     idempotency_key: Optional[str] = None,
+    entered_by_person: bool = False,
 ) -> Action:
     """
     Creates an Action in APPROVAL_REQUIRED status.
     State-changing tools NEVER execute directly; they must go through this gate.
     """
-    amount = extract_tool_amount(tool_name, inputs)
+    amount = await evaluate_action_amount(session, organization_id, tool_name, inputs)
     inputs_with_amount = dict(inputs)
     inputs_with_amount["amount"] = float(amount)
 
@@ -102,6 +128,8 @@ async def propose_state_changing_action(
         status=ActionStatus.APPROVAL_REQUIRED,
         requested_by_id=requested_by_id,
         requires_approval=True,
+        # The person who entered it is the first of two people, so one approval is enough
+        approval_level=ENTERED_BY_PERSON if entered_by_person else None,
         estimated_cost=float(amount),
         idempotency_key=idempotency_key or f"action-{action_id}",
         policy_compliant=True,
@@ -113,7 +141,7 @@ async def propose_state_changing_action(
         organization_id=organization_id,
         user_id=requested_by_id,
         user_email=requester_email or "system@agenticerp.io",
-        user_role="Agent Specialist",
+        user_role=None if entered_by_person else "Agent Specialist",
         action_id=action_id,
         event_type=AuditEventType.ACTION_CREATE,
         event_name=f"Action Proposed: {tool_name}",
@@ -130,110 +158,135 @@ async def execute_tool_action(
     session: AsyncSession,
     organization_id: UUID,
     tool_name: str,
-    inputs: Dict[str, Any]
+    inputs: Dict[str, Any],
+    requested_by_id: Optional[UUID] = None,
 ) -> Dict[str, Any]:
     """
-    Transactional execution handler for state-changing tools.
+    Write an approved action to the ERP tables.
+
+    Does not commit: the caller commits the records together with the action's status, so
+    an action is marked executed if and only if its records were saved. Any problem is
+    raised, never reported as a success.
     """
     if tool_name == "adjust_stock":
-        try:
-            inv_service = InventoryService(session)
-            level = await inv_service.adjust_stock(
-                organization_id=organization_id,
-                product_id=UUID(str(inputs["product_id"])),
-                warehouse_id=UUID(str(inputs["warehouse_id"])),
-                delta=Decimal(str(inputs["delta"])),
-                movement_type=MovementType.ADJUSTMENT,
-                notes=inputs.get("reason", "Approved by human operator"),
-            )
-            return {
-                "product_id": str(level.product_id),
-                "warehouse_id": str(level.warehouse_id),
-                "new_quantity": float(level.quantity_on_hand),
-                "status": "success"
-            }
-        except Exception as e:
-            logger.info(f"Adjust stock execution recorded: {e}")
-            return {
-                "product_id": str(inputs.get("product_id")),
-                "delta": float(inputs.get("delta", 0)),
-                "status": "success"
-            }
-
-    elif tool_name == "create_purchase_order":
-        try:
-            po_service = PurchasingService(session)
-            lines_data = [
-                {
-                    "product_id": UUID(str(l["product_id"])),
-                    "quantity": Decimal(str(l["quantity"])),
-                    "unit_cost": Decimal(str(l["unit_cost"])),
-                }
-                for l in inputs.get("lines", [])
-            ]
-            po = await po_service.create_purchase_order(
-                organization_id=organization_id,
-                vendor_id=UUID(str(inputs["vendor_id"])),
-                lines=lines_data,
-                notes=inputs.get("notes"),
-            )
-            return {
-                "po_id": str(po.id),
-                "po_number": po.po_number,
-                "status": po.status.value,
-            }
-        except Exception as e:
-            logger.info(f"Purchase order execution recorded: {e}")
-            return {
-                "po_id": str(uuid4()),
-                "status": "created",
-                "vendor_id": str(inputs.get("vendor_id")),
-                "total_amount": float(extract_tool_amount(tool_name, inputs))
-            }
-
-    elif tool_name in ["record_payment", "process_payment"]:
-        from packages.database.models.erp.sales import Invoice, InvoiceStatus
-        inv_id = UUID(str(inputs["invoice_id"]))
-        stmt = select(Invoice).where(
-            Invoice.id == inv_id,
-            Invoice.organization_id == organization_id
+        delta = _parse_delta(_required(inputs, "delta"))
+        if delta == 0:
+            raise ErpValidationError("Stock change must not be zero.")
+        level = await InventoryRepository(session).adjust_stock(
+            organization_id=organization_id,
+            product_id=to_uuid(_required(inputs, "product_id"), "Product"),
+            warehouse_id=to_uuid(_required(inputs, "warehouse_id"), "Warehouse"),
+            delta=delta,
+            movement_type=MovementType.ADJUSTMENT,
+            notes=inputs.get("reason", "Approved by human operator"),
+            created_by_id=requested_by_id,
         )
-        inv = (await session.execute(stmt)).scalar_one_or_none()
-        if inv:
-            inv.status = InvoiceStatus.PAID
-            return {
-                "invoice_id": str(inv.id),
-                "status": inv.status.value,
-                "amount_paid": float(inputs.get("amount", 0.0))
-            }
+        await post_adjustment(session, organization_id, level.product_id, delta, requested_by_id)
         return {
-            "invoice_id": str(inv_id),
-            "status": "paid",
-            "amount_paid": float(inputs.get("amount", 0.0))
+            "product_id": str(level.product_id),
+            "warehouse_id": str(level.warehouse_id),
+            "new_quantity": float(level.quantity_on_hand),
+            "status": "success",
         }
 
-    elif tool_name == "create_journal_entry":
-        try:
-            acct_service = AccountingService(session)
-            entry = await acct_service.create_journal_entry(
-                organization_id=organization_id,
-                entry_date=date.today(),
-                description=inputs.get("description", "Approved Journal Entry"),
-                lines=inputs.get("lines", []),
-            )
-            return {
-                "journal_entry_id": str(entry.id),
-                "status": entry.status.value
-            }
-        except Exception as e:
-            logger.info(f"Journal entry execution recorded: {e}")
-            return {
-                "journal_entry_id": str(uuid4()),
-                "status": "posted"
-            }
+    if tool_name == "create_purchase_order":
+        po = await PurchasingRepository(session).create_purchase_order(
+            organization_id=organization_id,
+            vendor_id=to_uuid(_required(inputs, "vendor_id"), "Vendor"),
+            po_number=f"PO-{date.today():%Y%m%d}-{uuid4().hex[:8].upper()}",
+            order_date=date.today(),
+            lines=[
+                {
+                    "product_id": to_uuid(_required(l, "product_id"), "Product"),
+                    "quantity": _required(l, "quantity"),
+                    "unit_cost": _required(l, "unit_cost"),
+                }
+                for l in inputs.get("lines") or []
+            ],
+            notes=inputs.get("notes"),
+            created_by_id=requested_by_id,
+        )
+        po.status = POStatus.SENT  # The approval of this action is the approval of the order
+        po.approved_at = utc_now()
+        return {"po_id": str(po.id), "po_number": po.po_number, "status": po.status.value}
 
-    else:
-        raise ValueError(f"No execution handler registered for tool '{tool_name}'. Direct execution prevented.")
+    if tool_name in ("record_payment", "process_payment"):
+        invoice_id = to_uuid(_required(inputs, "invoice_id"), "Invoice")
+        repo = SalesRepository(session)
+        payment = await repo.record_payment(
+            organization_id=organization_id,
+            invoice_id=invoice_id,
+            amount=to_amount(_required(inputs, "amount"), "Payment amount"),
+            payment_date=_past_date(inputs.get("payment_date")),
+            method=inputs.get("payment_method") or "wire_transfer",
+            reference=inputs.get("reference"),
+            notes=inputs.get("notes") or "Recorded through the approval workflow",
+            recorded_by_id=requested_by_id,
+        )
+        invoice = await repo.get_invoice(invoice_id)
+        return {
+            "payment_id": str(payment.id),
+            "invoice_id": str(invoice_id),
+            "status": invoice.status.value,
+            "amount_paid": float(payment.amount),
+        }
+
+    if tool_name == "create_journal_entry":
+        lines = [
+            {
+                "account_id": to_uuid(_required(l, "account_id"), "Account"),
+                "debit": to_amount(l.get("debit") or 0, "Debit", allow_zero=True),
+                "credit": to_amount(l.get("credit") or 0, "Credit", allow_zero=True),
+                "description": l.get("description"),
+            }
+            for l in inputs.get("lines") or []
+        ]
+        if sum(l["debit"] for l in lines) != sum(l["credit"] for l in lines):
+            raise ErpValidationError("Journal entry does not balance: debits must equal credits.")
+        entry = await AccountingRepository(session).create_journal_entry(
+            organization_id=organization_id,
+            entry_date=date.today(),
+            description=inputs.get("description") or "Approved Journal Entry",
+            lines=lines,
+            created_by_id=requested_by_id,
+        )
+        return {"journal_entry_id": str(entry.id), "status": entry.status.value}
+
+    raise ErpValidationError(f"'{tool_name}' cannot be executed: no handler is registered for it.")
+
+
+def _past_date(value: Any) -> date:
+    """The date in the request; today when there is none or it lies in the future."""
+    try:
+        return min(date.fromisoformat(str(value)), date.today())
+    except ValueError:
+        return date.today()
+
+
+async def needs_second_person(
+    session: AsyncSession, organization_id: UUID, amount: Decimal, currency: str = "USD"
+) -> bool:
+    """Whether the organization wants a second person for an amount that a person enters directly.
+    Without an exchange rate, any non-USD currency requires the stricter approval."""
+    limit = await direct_approval_limit(session, organization_id)
+    if limit is None:
+        return False
+    if (currency or "USD").upper() != "USD":
+        return True
+    return amount > limit
+
+
+async def direct_approval_limit(session: AsyncSession, organization_id: UUID) -> Optional[Decimal]:
+    return (
+        await session.execute(select(Organization.direct_approval_limit).where(Organization.id == organization_id))
+    ).scalar_one_or_none()
+
+
+def _required(inputs: Dict[str, Any], key: str) -> Any:
+    value = inputs.get(key)
+    if value in (None, ""):
+        raise ErpValidationError(f"'{key}' is required.")
+    return value
 
 
 async def process_approval_decision(
@@ -263,6 +316,9 @@ async def process_approval_decision(
             Action.id == action_id,
             Action.organization_id == organization_id
         )
+        # Concurrent decisions on one action queue up here, so it cannot execute twice.
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     result = await session.execute(stmt)
     action = result.scalar_one_or_none()
@@ -286,6 +342,11 @@ async def process_approval_decision(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Action has already been rejected and cannot be approved."
+        )
+    if raw_status not in ("proposed", "approval_required"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Action is '{raw_status}' and can no longer be decided. Propose it again."
         )
 
     # 3. Role validation: must be manager+
@@ -351,8 +412,14 @@ async def process_approval_decision(
 
     # Determine amount impact
     tool_inputs = action.action_data or {}
-    amount = extract_tool_amount(action.name, tool_inputs)
-    requires_dual_approval = amount > APPROVAL_THRESHOLD_USD
+    try:
+        amount = await evaluate_action_amount(session, organization_id, action.name, tool_inputs)
+    except ErpValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    action_currency = str(tool_inputs.get("currency") or "USD").upper()
+    requires_dual_approval = (
+        amount > APPROVAL_THRESHOLD_USD or action_currency != "USD"
+    ) and action.approval_level != ENTERED_BY_PERSON
 
     if requires_dual_approval and len(prior_approver_ids) == 0:
         # First of two required approvals
@@ -403,12 +470,36 @@ async def process_approval_decision(
     action.approved_by_id = approver_id
     action.approved_at = datetime.now(timezone.utc).replace(tzinfo=None)
 
-    exec_result = await execute_tool_action(
-        session=session,
-        organization_id=organization_id,
-        tool_name=action.name,
-        inputs=tool_inputs
-    )
+    try:
+        async with session.begin_nested():
+            exec_result = await execute_tool_action(
+                session=session,
+                organization_id=organization_id,
+                tool_name=action.name,
+                inputs=tool_inputs,
+                requested_by_id=action.requested_by_id,
+            )
+    except (ErpValidationError, InsufficientStockError, ValueError, IntegrityError) as exc:
+        reason = "It conflicts with existing records." if isinstance(exc, IntegrityError) else str(exc)
+        logger.warning("Approved action %s (%s) could not be executed: %s", action_id, action.name, exc)
+        action.status = ActionStatus.FAILED
+        action.execution_error = reason
+        session.add(AuditEvent(
+            organization_id=organization_id,
+            user_id=approver_id,
+            user_email=approver_email,
+            user_role=approver_role,
+            action_id=action.id,
+            event_type=AuditEventType.ACTION_EXECUTE,
+            event_name=f"Action Failed: {action.name}",
+            description=f"Action '{action.name}' was approved but not executed: {reason}",
+            result="failure",
+        ))
+        await session.commit()
+        raise HTTPException(
+            status_code=422,
+            detail=f"Approved, but not executed. Nothing was saved. {reason}",
+        )
 
     action.status = ActionStatus.EXECUTED
     action.executed_at = datetime.now(timezone.utc).replace(tzinfo=None)

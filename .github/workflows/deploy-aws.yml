@@ -1,12 +1,11 @@
 name: Deploy to AWS ECS
 
+# Runs after all CI quality gates have passed on main, or by hand.
 on:
-  push:
+  workflow_run:
+    workflows: [ "CI Quality Gates" ]
+    types: [ completed ]
     branches: [ main ]
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - '.gitignore'
   workflow_dispatch:
     inputs:
       environment:
@@ -25,12 +24,23 @@ permissions:
 jobs:
   deploy:
     name: Build, Push to ECR & Deploy to ECS Fargate
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
-    concurrency: production-deployment
+    environment: ${{ inputs.environment || 'production' }}
+    concurrency: deployment-${{ inputs.environment || 'production' }}
+    env:
+      PREFIX: ${{ inputs.environment || 'production' }}
+      # The commit that CI has tested, which may no longer be the newest one
+      IMAGE_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+      CLUSTER_NAME: ${{ inputs.environment || 'production' }}-agentic-erp-cluster
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.IMAGE_TAG }}
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -49,12 +59,10 @@ jobs:
       - name: Build and Push Backend API Image
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: production-agentic-erp-api
-          IMAGE_TAG: ${{ github.sha }}
+          ECR_REPOSITORY: ${{ env.PREFIX }}-agentic-erp-api
         run: |
-          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
 
       # ------------------------------------------------------------------------
       # 2. BUILD & PUSH NEXT.JS WEB FRONTEND IMAGE
@@ -62,28 +70,36 @@ jobs:
       - name: Build and Push Web Frontend Image
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: production-agentic-erp-web
-          IMAGE_TAG: ${{ github.sha }}
+          ECR_REPOSITORY: ${{ env.PREFIX }}-agentic-erp-web
         run: |
-          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPOSITORY:latest ./apps/web
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG ./apps/web
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
 
       # ------------------------------------------------------------------------
       # 3. RUN DATABASE MIGRATIONS ON RDS (One-off Task)
       # ------------------------------------------------------------------------
       - name: Run Alembic Database Migrations
         env:
-          CLUSTER_NAME: production-agentic-erp-cluster
-          TASK_DEF: production-erp-api
+          NETWORK: "awsvpcConfiguration={subnets=[${{ secrets.AWS_APP_SUBNET_1 }}],securityGroups=[${{ secrets.AWS_APP_SG_ID }}],assignPublicIp=DISABLED}"
         run: |
-          echo "Triggering Alembic migration on AWS ECS..."
-          aws ecs run-task \
-            --cluster $CLUSTER_NAME \
-            --task-definition $TASK_DEF \
+          # The services are only updated after this task has ended successfully
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$CLUSTER_NAME" \
+            --task-definition "$PREFIX-erp-migrate" \
             --launch-type FARGATE \
-            --network-configuration "awsvpcConfiguration={subnets=[${{ secrets.AWS_APP_SUBNET_1 }}],securityGroups=[${{ secrets.AWS_APP_SG_ID }}],assignPublicIp=ENABLED}" \
-            --overrides '{"containerOverrides": [{"name": "api", "command": ["alembic", "upgrade", "head"]}]}' || true
+            --network-configuration "$NETWORK" \
+            --query 'tasks[0].taskArn' --output text)
+          if [ -z "$TASK_ARN" ] || [ "$TASK_ARN" = "None" ]; then
+            echo "The migration task could not be started."
+            exit 1
+          fi
+          aws ecs wait tasks-stopped --cluster "$CLUSTER_NAME" --tasks "$TASK_ARN"
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "$CLUSTER_NAME" --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "The migration failed (exit code: $EXIT_CODE). Nothing was deployed. See the log group /ecs/$PREFIX-agentic-erp-api."
+            exit 1
+          fi
 
       # ------------------------------------------------------------------------
       # 4. ROLLING DEPLOY TO ECS SERVICES
@@ -91,28 +107,38 @@ jobs:
       - name: Update ECS API Service
         run: |
           aws ecs update-service \
-            --cluster production-agentic-erp-cluster \
-            --service production-erp-api-service \
+            --cluster "$CLUSTER_NAME" \
+            --service "$PREFIX"-erp-api-service \
             --force-new-deployment
 
       - name: Update ECS Web Service
         run: |
           aws ecs update-service \
-            --cluster production-agentic-erp-cluster \
-            --service production-erp-web-service \
+            --cluster "$CLUSTER_NAME" \
+            --service "$PREFIX"-erp-web-service \
             --force-new-deployment
 
       - name: Update ECS Worker Service
         run: |
           aws ecs update-service \
-            --cluster production-agentic-erp-cluster \
-            --service production-erp-worker-service \
+            --cluster "$CLUSTER_NAME" \
+            --service "$PREFIX"-erp-worker-service \
             --force-new-deployment
+
+      - name: Update ECS Scheduler Service
+        run: |
+          aws ecs update-service \
+            --cluster "$CLUSTER_NAME" \
+            --service "$PREFIX"-erp-beat-service \
+            --force-new-deployment
+
+      - name: Wait Until All Services Run the New Version
+        run: |
+          aws ecs wait services-stable --cluster "$CLUSTER_NAME" --services \
+            "$PREFIX-erp-api-service" "$PREFIX-erp-web-service" "$PREFIX-erp-worker-service" "$PREFIX-erp-beat-service"
 
       - name: Verify API Health Check via Load Balancer
         run: |
-          echo "Waiting for services to roll out cleanly..."
-          sleep 30
           ALB_URL="${{ secrets.ALB_DNS_NAME }}"
           if [ -n "$ALB_URL" ]; then
             curl --fail --retry 5 --retry-delay 10 "https://$ALB_URL/health" || curl --fail --retry 5 --retry-delay 10 "http://$ALB_URL/health"

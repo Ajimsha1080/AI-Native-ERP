@@ -1,6 +1,6 @@
+import { randomBytes } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-
-const API_BASE = process.env.INTERNAL_API_URL || process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8010";
+import { API_BASE, backendHeaders, errorText } from "@/lib/backend";
 
 export async function POST(req: NextRequest) {
   try {
@@ -9,7 +9,7 @@ export async function POST(req: NextRequest) {
 
     const registerRes = await fetch(`${API_BASE}/api/v1/auth/register`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: backendHeaders(req),
       body: JSON.stringify({
         email,
         password,
@@ -23,7 +23,7 @@ export async function POST(req: NextRequest) {
 
     if (!registerRes.ok) {
       return NextResponse.json(
-        { error: regData.detail || "Registration failed" },
+        { error: errorText(regData, "Registration failed") },
         { status: registerRes.status }
       );
     }
@@ -31,7 +31,7 @@ export async function POST(req: NextRequest) {
     // Auto-login on success
     const loginRes = await fetch(`${API_BASE}/api/v1/auth/login`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: backendHeaders(req),
       body: JSON.stringify({ email, password }),
     });
 
@@ -46,17 +46,16 @@ export async function POST(req: NextRequest) {
     }
 
     const { access_token, refresh_token, expires_in } = loginData;
-    const isProduction = process.env.NODE_ENV === "production";
+    const isSecure = req.nextUrl.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https";
 
     const response = NextResponse.json({
       success: true,
       user: { email, organization_id: regData.organization_id },
-      access_token,
     });
 
     response.cookies.set("access_token", access_token, {
       httpOnly: true,
-      secure: isProduction,
+      secure: isSecure,
       sameSite: "lax",
       maxAge: expires_in || 1800,
       path: "/",
@@ -64,7 +63,15 @@ export async function POST(req: NextRequest) {
 
     response.cookies.set("refresh_token", refresh_token, {
       httpOnly: true,
-      secure: isProduction,
+      secure: isSecure,
+      sameSite: "lax",
+      maxAge: 7 * 24 * 60 * 60,
+      path: "/",
+    });
+
+    response.cookies.set("csrf_token", randomBytes(32).toString("hex"), {
+      httpOnly: false,
+      secure: isSecure,
       sameSite: "lax",
       maxAge: 7 * 24 * 60 * 60,
       path: "/",

@@ -4,31 +4,26 @@ Security middleware.
 Provides security-related middleware for the application.
 """
 
+import hmac
 import uuid
 import logging
 from typing import Optional, Set
 from fastapi import Request, Response, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
-from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
-from jose import JWTError, jwt
+import jwt
+from jwt import PyJWTError as JWTError
 
 from packages.config import get_settings
 from packages.database import get_db
 from packages.auth.dependencies import get_current_user, UserTokenPayload
 from packages.auth.tokens import TokenBlacklist
+from packages.security.rates import rate_limiter
 
 settings = get_settings()
 logger = logging.getLogger("security")
-
-# Rate limiting
-limiter = Limiter(key_func=get_remote_address)
 
 
 class TokenBlacklistStore:
@@ -67,23 +62,39 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
         request.state.request_id = request_id
         
-        # 1. Check Bearer token blacklist / revocation
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:].strip()
-            if self.is_token_blacklisted(token):
-                logger.warning(f"Rejected blacklisted token for request to {request.url.path}")
-                return JSONResponse(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    content={"detail": "Token has been revoked or blacklisted."},
-                    headers={"WWW-Authenticate": "Bearer", "X-Request-ID": request_id}
-                )
+        # 1. Rate limiting, before any work is done for the request
+        rate_limit = await rate_limiter.check(request)
+        if rate_limit and not rate_limit.allowed:
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"detail": "Too many requests. Please try again later."},
+                headers={**rate_limit.headers(), "X-Request-ID": request_id},
+            )
+
+        # Token revocation is checked by get_current_user, for every authenticated route.
+
+        # 1b. CSRF protection for cookie-authenticated state-changing requests
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            has_bearer = request.headers.get("Authorization", "").startswith("Bearer ")
+            has_access_cookie = bool(request.cookies.get("access_token"))
+            if has_access_cookie and not has_bearer:
+                csrf_cookie = request.cookies.get("csrf_token", "")
+                csrf_header = request.headers.get("X-CSRF-Token", "")
+                if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={"detail": "CSRF validation failed"},
+                        headers={"X-Request-ID": request_id},
+                    )
 
         # 2. Process downstream request
         response = await call_next(request)
 
         # 3. Inject strict security headers
         response.headers["X-Request-ID"] = request_id
+        if rate_limit:
+            for name, value in rate_limit.headers().items():
+                response.headers[name] = value
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["X-XSS-Protection"] = "1; mode=block"
@@ -242,14 +253,3 @@ def get_api_key_auth() -> APIKeyAuth:
         APIKeyAuth: API key auth instance
     """
     return api_key_auth
-
-
-# Security middleware chain
-security_middleware_stack = [
-    Middleware(SlowAPIMiddleware),
-    Middleware(
-        limiter,
-        key_func=get_remote_address,
-        error_callback=_rate_limit_exceeded_handler
-    )
-]

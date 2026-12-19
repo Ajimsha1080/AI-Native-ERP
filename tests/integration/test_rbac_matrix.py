@@ -15,7 +15,9 @@ import uuid
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select
 
+from tests.conftest import member_token
 from apps.api.main import app
+from packages.database.tenant_context import set_tenant_context
 from packages.auth.tokens import create_access_token
 from packages.database.core import async_session_scope
 from packages.database.models.user import User, OrganizationMember, UserStatus
@@ -27,6 +29,7 @@ async def test_complete_rbac_matrix_and_owner_safeguards():
     org_id = uuid.uuid4()
 
     async with async_session_scope() as session:
+        await set_tenant_context(session, org_id)
         # Create organization
         org = Organization(
             id=org_id,
@@ -73,16 +76,16 @@ async def test_complete_rbac_matrix_and_owner_safeguards():
         await session.commit()
 
     # Generate JWT access tokens
-    owner_token = create_access_token(
+    owner_token = await member_token(
         user_id=owner_user.id, org_id=org_id, role="owner", email=owner_user.email
     )
-    admin_token = create_access_token(
+    admin_token = await member_token(
         user_id=admin_user.id, org_id=org_id, role="admin", email=admin_user.email
     )
-    manager_token = create_access_token(
+    manager_token = await member_token(
         user_id=manager_user.id, org_id=org_id, role="manager", email=manager_user.email
     )
-    viewer_token = create_access_token(
+    viewer_token = await member_token(
         user_id=viewer_user.id, org_id=org_id, role="viewer", email=viewer_user.email
     )
 
@@ -199,4 +202,5 @@ async def test_complete_rbac_matrix_and_owner_safeguards():
             headers={"Authorization": f"Bearer {owner_token}"},
         )
         assert res_del_org_owner.status_code == 200
-        assert "deactivated successfully" in res_del_org_owner.json()["message"]
+        assert res_del_org_owner.json()["status"] == "scheduled"
+        assert "The workspace is closed" in res_del_org_owner.json()["message"]

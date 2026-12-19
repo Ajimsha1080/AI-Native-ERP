@@ -1,297 +1,360 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
-import Link from "next/link";
-import { apiClient } from "../../lib/api-client";
-import { useAuth } from "../../lib/auth-context";
-import { Pagination } from "../../components/Pagination";
-import { EmptyState } from "../../components/EmptyState";
-import { ErrorState } from "../../components/ErrorState";
-import { RoleBadge } from "../../components/RoleBadge";
+import { useState } from "react";
+import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, formStyle, formatDate, inputStyle, useAction, useLoad } from "@/components/ui";
+import { Latest, formValues, money, today } from "@/components/erp";
+import { apiClient } from "@/lib/api-client";
+import { useAuth } from "@/lib/auth-context";
 
-interface InvoiceItem {
+interface Invoice {
   id: string;
-  customer: string;
-  amount: string;
+  invoice_number: string;
+  issue_date: string;
+  due_date: string;
   status: string;
-  date: string;
-  due_date?: string;
+  customer_id: string | null;
+  total_amount: string;
+  tax_amount: string;
+  currency: string;
+  payments: { amount: string }[];
 }
 
-interface FinanceDashboardData {
-  insight?: { title: string; description: string };
-  kpis?: Array<{ label: string; value: string; delta: string; trend: string }>;
-  invoices?: InvoiceItem[];
+interface Account {
+  id: string;
+  code: string;
+  name: string;
+  account_type: string;
+  currency: string;
 }
+
+interface Entry {
+  id: string;
+  entry_date: string;
+  description: string;
+  reference: string | null;
+  status: string;
+  reversal_of_id: string | null;
+  lines: { id: string; account_id: string; debit: string; credit: string }[];
+}
+
+interface Line {
+  account_id: string;
+  code: string;
+  name: string;
+  amount: string;
+}
+
+const TABS = { invoices: "Invoices", reports: "Financial statements", ledger: "General ledger" } as const;
+type Tab = keyof typeof TABS;
 
 export default function FinancePage() {
-  const { user, canPerform } = useAuth();
-  const [data, setData] = useState<FinanceDashboardData | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(5);
+  const [tab, setTab] = useState<Tab>("invoices");
+  return (
+    <Page title="Finance" subtitle="Invoices, ledger and statements">
+      <div style={{ display: "flex", gap: "8px" }}>
+        {(Object.keys(TABS) as Tab[]).map((key) => <Button key={key} primary={tab === key} onClick={() => setTab(key)}>{TABS[key]}</Button>)}
+      </div>
+      {tab === "invoices" && <Invoices />}
+      {tab === "reports" && <Reports />}
+      {tab === "ledger" && <Ledger />}
+    </Page>
+  );
+}
 
-  const canManageFinance = canPerform(["owner", "admin", "manager"]);
+const open = (invoice: Invoice) => Number(invoice.total_amount) - invoice.payments.reduce((sum, p) => sum + Number(p.amount), 0);
 
-  const fetchData = useCallback(() => {
-    setIsLoading(true);
-    setError(null);
-    apiClient
-      .get("/api/v1/dashboard/finance")
-      .then((res) => {
-        setData(res);
-        setIsLoading(false);
-      })
-      .catch((err) => {
-        setError(err.message || "Failed to load financial records");
-        setIsLoading(false);
-      });
-  }, []);
+function Invoices() {
+  const { canPerform } = useAuth();
+  const canEdit = canPerform(["owner", "admin", "manager"]);
+  const state = useLoad<Invoice[]>("/api/v1/sales/invoices?page_size=100");
+  const customers = useLoad<{ id: string; name: string }[]>("/api/v1/sales/customers?page_size=100");
+  const { busy, notice, run } = useAction();
+  const [creating, setCreating] = useState(false);
+  const [paying, setPaying] = useState<Invoice | null>(null);
+  const [lines, setLines] = useState([1]);
 
-  useEffect(() => {
-    fetchData();
-  }, [fetchData]);
-
-  // Filter invoices
-  const filteredInvoices = useMemo(() => {
-    const list = data?.invoices || [];
-    return list.filter((inv) => {
-      const matchSearch =
-        inv.id.toLowerCase().includes(search.toLowerCase()) ||
-        inv.customer.toLowerCase().includes(search.toLowerCase());
-      const matchStatus =
-        statusFilter === "all" || inv.status.toLowerCase().includes(statusFilter.toLowerCase());
-      return matchSearch && matchStatus;
-    });
-  }, [data, search, statusFilter]);
-
-  // Paginated invoices
-  const paginatedInvoices = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredInvoices.slice(start, start + pageSize);
-  }, [filteredInvoices, page, pageSize]);
+  const change = async (action: () => Promise<unknown>, text: string) => {
+    const done = await run(action, text);
+    if (done) state.reload();
+    return done;
+  };
+  const create = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const { invoice_number, issue_date, due_date, currency, customer_id, ...values } = formValues(e.currentTarget);
+    const body = {
+      invoice_number, issue_date, due_date, currency, customer_id,
+      lines: lines.map((n) => ({
+        description: values[`description-${n}`], quantity: values[`quantity-${n}`],
+        unit_price: values[`price-${n}`], tax_rate: values[`tax-${n}`] || "0",
+      })),
+    };
+    if (await change(() => apiClient.post("/api/v1/sales/invoices", body), "The draft was created. Send it to book it in the ledger.")) {
+      setCreating(false);
+      setLines([1]);
+    }
+  };
+  const pay = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const body = { invoice_id: paying?.id, ...formValues(e.currentTarget) };
+    if (await change(() => apiClient.post("/api/v1/sales/payments", body), "The payment was recorded.")) setPaying(null);
+  };
+  const customerName = (id: string | null) => customers.data?.find((c) => c.id === id)?.name || "—";
 
   return (
-    <main className="main">
-      <div className="topbar">
-        <div className="flex items-center gap-3">
-          <div className="breadcrumb">Finance</div>
-          <RoleBadge />
-        </div>
-        <div className="search-bar">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-          </svg>
-          <input
-            type="text"
-            placeholder="Search invoices, clients..."
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
-          />
-                  </div>
-      </div>
-
-      <div className="content">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-          <div>
-            <h1 className="display" style={{ fontSize: "24px" }}>Financial Overview</h1>
-            <p className="text-sm text-dim">Real-time ledger entries, cash flow, accounts receivable, and automated reconciliation</p>
-          </div>
-          <div className="flex items-center gap-2">
-            {canManageFinance && (
-              <button
-                className="btn btn-secondary"
-                onClick={() => alert("Invoice generation dialog opened.")}
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
-                New Invoice
-              </button>
-            )}
-            <Link href="/?context=Finance" className="btn btn-primary" style={{ background: "var(--ai-core)" }}>
-              Ask Finance Agent
-            </Link>
-          </div>
-        </div>
-
-        {/* Loading State */}
-        {isLoading && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
-            <div className="skeleton" style={{ height: "64px", borderRadius: "8px" }} />
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: "16px" }}>
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-              <div className="skeleton" style={{ height: "110px", borderRadius: "8px" }} />
-            </div>
-            <div className="skeleton" style={{ height: "320px", borderRadius: "8px" }} />
-          </div>
-        )}
-
-        {/* Error State */}
-        {!isLoading && error && (
-          <ErrorState
-            title="Failed to retrieve financial ledger"
-            message={error}
-            onRetry={fetchData}
-          />
-        )}
-
-        {/* Loaded Content */}
-        {!isLoading && !error && data && (
-          <>
-            {/* AI Insight Card */}
-            {data.insight && (
-              <div className="ai-insight" style={{ marginBottom: "24px" }}>
-                <div className="ai-icon">
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83" />
-                  </svg>
-                </div>
-                <div>
-                  <h4 className="font-semibold text-sm mb-1" style={{ color: "var(--ai-core)" }}>
-                    {data.insight.title || "Financial Insight Engine"}
-                  </h4>
-                  <p className="text-sm text-dim">
-                    {data.insight.description || "Real-time financial ledgers synced."}{" "}
-                    <Link href="/?context=Finance" style={{ color: "var(--ai-core)", textDecoration: "underline" }}>
-                      Run Cash Flow Forecast
-                    </Link>
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {/* KPI Cards */}
-            <div className="kpi-grid" style={{ marginBottom: "32px" }}>
-              {(data.kpis || []).map((kpi, i) => (
-                <div key={i} className="kpi-card">
-                  <div className="kpi-label">{kpi.label}</div>
-                  <div className="kpi-val">{kpi.value}</div>
-                  <div className={`kpi-delta ${kpi.trend}`}>{kpi.delta}</div>
-                </div>
-              ))}
-            </div>
-
-            {/* Filter Toolbar */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
-              <div style={{ display: "flex", gap: "8px" }}>
-                {["all", "paid", "pending", "overdue"].map((st) => (
-                  <button
-                    key={st}
-                    onClick={() => {
-                      setStatusFilter(st);
-                      setPage(1);
-                    }}
-                    style={{
-                      padding: "6px 12px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      fontWeight: 500,
-                      border: "1px solid " + (statusFilter === st ? "var(--accent)" : "var(--border)"),
-                      background: statusFilter === st ? "var(--accent)" : "var(--surface)",
-                      color: statusFilter === st ? "#ffffff" : "var(--text)",
-                      cursor: "pointer",
-                      textTransform: "capitalize",
-                    }}
-                  >
-                    {st}
-                  </button>
-                ))}
-              </div>
-              <span className="text-xs text-dim">
-                {filteredInvoices.length} invoices found
-              </span>
-            </div>
-
-            {/* Empty State vs Invoices Table */}
-            {filteredInvoices.length === 0 ? (
-              <EmptyState
-                title="No invoices or transactions found"
-                description={
-                  search || statusFilter !== "all"
-                    ? "No invoices match your current filter criteria."
-                    : "Your financial ledger currently has no invoices. Issue an invoice or connect QuickBooks."
-                }
-                actionLabel={search || statusFilter !== "all" ? "Reset Filters" : "Create Invoice"}
-                onAction={() => {
-                  setSearch("");
-                  setStatusFilter("all");
-                }}
-                canPerformAction={true}
-              />
-            ) : (
-              <div className="table-wrapper">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Invoice ID</th>
-                      <th>Customer / Account</th>
-                      <th>Amount</th>
-                      <th>Payment Status</th>
-                      <th>Issued Date</th>
-                      {canManageFinance && <th style={{ textAlign: "right" }}>Actions</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {paginatedInvoices.map((inv, i) => (
-                      <tr key={i}>
-                        <td className="mono" style={{ fontWeight: 600 }}>{inv.id}</td>
-                        <td className="font-medium">{inv.customer}</td>
-                        <td className="mono" style={{ fontWeight: 600 }}>{inv.amount}</td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              inv.status.toLowerCase() === "paid"
-                                ? "active"
-                                : inv.status.toLowerCase() === "pending"
-                                ? "warning"
-                                : "error"
-                            }`}
-                          >
-                            {inv.status}
-                          </span>
-                        </td>
-                        <td className="text-dim">{inv.date}</td>
-                        {canManageFinance && (
-                          <td style={{ textAlign: "right" }}>
-                            <button
-                              className="btn btn-secondary"
-                              style={{ padding: "4px 8px", fontSize: "11px" }}
-                              onClick={() => alert(`Review invoice ${inv.id}`)}
-                            >
-                              Review
-                            </button>
-                          </td>
+    <>
+      <Notice notice={notice} />
+      <Panel title="Invoices" actions={canEdit && <Button primary onClick={() => setCreating(true)}>New invoice</Button>}>
+        <Loaded state={state}>
+          {(invoices) => (
+            <>
+              <Table
+                empty="No invoices yet."
+                head={["Number", "Customer", "Issued", "Due", "Total", "Tax", "Open", "Status", ...(canEdit ? ["Actions"] : [])]}
+                rows={invoices.map((i) => ({
+                  key: i.id,
+                  cells: [
+                    <span key="n" className="mono">{i.invoice_number}</span>, customerName(i.customer_id), formatDate(i.issue_date), formatDate(i.due_date),
+                    money(i.total_amount, i.currency), money(i.tax_amount, i.currency), i.status === "void" ? "—" : money(open(i), i.currency), <Status key="s" value={i.status} />,
+                    ...(canEdit ? [
+                      <div key="x" style={{ display: "flex", gap: "6px" }}>
+                        <a href={`/api/v1/sales/invoices/${i.id}/pdf`} target="_blank" rel="noreferrer" className="btn btn-secondary text-xs" style={{ padding: "4px 8px", textDecoration: "none" }}>PDF</a>
+                        {i.status === "draft" && <Button small disabled={busy} onClick={() => change(() => apiClient.post(`/api/v1/sales/invoices/${i.id}/send`), "The invoice is booked as sent.")}>Mark as sent</Button>}
+                        {!["paid", "void"].includes(i.status) && <Button small disabled={busy} onClick={() => setPaying(i)}>Record payment</Button>}
+                        {!["paid", "void"].includes(i.status) && i.payments.length === 0 && (
+                          <Button small danger disabled={busy} onClick={() => {
+                            if (window.confirm(`Void invoice ${i.invoice_number}? This cannot be undone.`)) change(() => apiClient.post(`/api/v1/sales/invoices/${i.id}/void`), "The invoice is void.");
+                          }}>Void</Button>
                         )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                {/* Pagination Controls */}
-                <Pagination
-                  currentPage={page}
-                  totalItems={filteredInvoices.length}
-                  pageSize={pageSize}
-                  onPageChange={setPage}
-                  onPageSizeChange={(newSize) => {
-                    setPageSize(newSize);
-                    setPage(1);
-                  }}
-                />
+                      </div>,
+                    ] : []),
+                  ],
+                }))}
+              />
+              <Latest count={invoices.length} />
+            </>
+          )}
+        </Loaded>
+      </Panel>
+      {creating && (
+        <Modal wide title="New invoice" onClose={() => setCreating(false)}>
+          <form onSubmit={create} style={formStyle}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px" }}>
+              <Labeled label="Number"><input name="invoice_number" required maxLength={100} style={inputStyle} /></Labeled>
+              <Labeled label="Customer">
+                <select name="customer_id" required style={inputStyle}>
+                  <option value="">Choose...</option>
+                  {customers.data?.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </Labeled>
+              <Labeled label="Issued"><input name="issue_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+              <Labeled label="Due"><input name="due_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+              <Labeled label="Currency"><input name="currency" required pattern="[A-Z]{3}" defaultValue="USD" style={inputStyle} /></Labeled>
+            </div>
+            {lines.map((n) => (
+              <div key={n} style={{ display: "grid", gridTemplateColumns: "3fr 1fr 1fr 1fr auto", gap: "8px", alignItems: "end" }}>
+                <Labeled label="Description"><input name={`description-${n}`} required style={inputStyle} /></Labeled>
+                <Labeled label="Quantity"><input name={`quantity-${n}`} type="number" min="0.0001" step="any" required defaultValue="1" style={inputStyle} /></Labeled>
+                <Labeled label="Unit price"><input name={`price-${n}`} type="number" min="0" step="any" required style={inputStyle} /></Labeled>
+                <Labeled label="Tax %"><input name={`tax-${n}`} type="number" min="0" max="100" step="any" defaultValue="0" style={inputStyle} /></Labeled>
+                <Button aria-label="Remove line" disabled={lines.length === 1} onClick={() => setLines(lines.filter((l) => l !== n))}>✕</Button>
               </div>
-            )}
-          </>
+            ))}
+            <div><Button onClick={() => setLines([...lines, Math.max(...lines) + 1])}>Add line</Button></div>
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Create draft</Button>
+          </form>
+        </Modal>
+      )}
+      {paying && (
+        <Modal title={`Payment for ${paying.invoice_number}`} onClose={() => setPaying(null)}>
+          <form onSubmit={pay} style={formStyle}>
+            <Labeled label={`Amount (${paying.currency})`}><input name="amount" type="number" min="0.01" step="0.01" required defaultValue={open(paying).toFixed(2)} style={inputStyle} /></Labeled>
+            <Labeled label="Date"><input name="payment_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+            <Labeled label="Method">
+              <select name="method" style={inputStyle}>
+                <option value="wire_transfer">Bank transfer</option><option value="card">Card</option><option value="cash">Cash</option><option value="check">Check</option>
+              </select>
+            </Labeled>
+            <Labeled label="Reference (optional)"><input name="reference" maxLength={255} style={inputStyle} /></Labeled>
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Record payment</Button>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+interface Income { currency: string; revenue: Line[]; expenses: Line[]; total_revenue: string; total_expenses: string; net_income: string }
+interface Sheet { currency: string; assets: Line[]; liabilities: Line[]; equity: Line[]; accumulated_earnings: string; total_assets: string; total_liabilities: string; total_equity: string }
+
+function Statement({ groups, currency }: { groups: [string, Line[], string][]; currency: string }) {
+  return (
+    <div className="table-wrapper">
+      <table>
+        <tbody>
+          {groups.map(([title, lines, total]) => [
+            ...lines.map((l) => <tr key={l.account_id}><td className="mono">{l.code}</td><td>{l.name}</td><td>{money(l.amount, currency)}</td></tr>),
+            <tr key={title}><td /><td className="font-semibold">{title}</td><td className="font-semibold">{money(total, currency)}</td></tr>,
+          ])}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function Reports() {
+  const [range, setRange] = useState({ start: `${today().slice(0, 4)}-01-01`, end: today() });
+  const income = useLoad<Income[]>(`/api/v1/accounting/income-statement?start=${range.start}&end=${range.end}`);
+  const sheet = useLoad<Sheet[]>(`/api/v1/accounting/balance-sheet?as_of=${range.end}`);
+  return (
+    <>
+      <Panel>
+        <div style={{ display: "flex", gap: "12px", maxWidth: "420px" }}>
+          <Labeled label="From"><input type="date" required max={range.end} value={range.start} onChange={(e) => e.target.value && setRange({ ...range, start: e.target.value })} style={inputStyle} /></Labeled>
+          <Labeled label="To"><input type="date" required min={range.start} value={range.end} onChange={(e) => e.target.value && setRange({ ...range, end: e.target.value })} style={inputStyle} /></Labeled>
+        </div>
+        <p className="text-xs text-dim" style={{ marginTop: "12px" }}>From posted ledger entries. Each currency has its own statement; amounts are not converted.</p>
+      </Panel>
+      <Loaded state={income}>
+        {(statements) => statements.length === 0 ? <Panel title="Income statement"><p className="text-sm text-dim">No posted entries in this period.</p></Panel> : (
+          <>{statements.map((s) => (
+            <Panel key={s.currency} title={`Income statement (${s.currency})`}>
+              <Statement currency={s.currency} groups={[["Revenue", s.revenue, s.total_revenue], ["Expenses", s.expenses, s.total_expenses], ["Net income", [], s.net_income]]} />
+            </Panel>
+          ))}</>
         )}
-      </div>
-    </main>
+      </Loaded>
+      <Loaded state={sheet}>
+        {(statements) => (
+          <>{statements.map((s) => (
+            <Panel key={s.currency} title={`Balance sheet (${s.currency})`}>
+              <Statement currency={s.currency} groups={[
+                ["Assets", s.assets, s.total_assets], ["Liabilities", s.liabilities, s.total_liabilities],
+                ["Accumulated earnings", [], s.accumulated_earnings], ["Equity including earnings", s.equity, s.total_equity],
+              ]} />
+            </Panel>
+          ))}</>
+        )}
+      </Loaded>
+    </>
+  );
+}
+
+function Ledger() {
+  const { canPerform } = useAuth();
+  const canEdit = canPerform(["owner", "admin", "manager"]);
+  const accounts = useLoad<Account[]>("/api/v1/accounting/accounts?page_size=100");
+  const entries = useLoad<Entry[]>("/api/v1/accounting/journal-entries?page_size=100");
+  const { busy, notice, run } = useAction();
+  const [form, setForm] = useState<"account" | "entry" | "close" | null>(null);
+  const [lines, setLines] = useState([1, 2]);
+
+  const submit = async (action: () => Promise<unknown>, text: string) => {
+    if (await run(action, text)) {
+      setForm(null);
+      accounts.reload();
+      entries.reload();
+    }
+  };
+  const save = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const values = formValues(e.currentTarget);
+    if (form === "account") return submit(() => apiClient.post("/api/v1/accounting/accounts", values), "The account was created.");
+    if (form === "close") return submit(() => apiClient.post("/api/v1/accounting/close", { through: values.through || null }), values.through ? "The period is closed." : "All periods are open.");
+    const { entry_date, description, reference } = values;
+    return submit(() => apiClient.post("/api/v1/accounting/journal-entries", {
+      entry_date, description, reference,
+      lines: lines.map((n) => ({ account_id: values[`account-${n}`], debit: values[`debit-${n}`] || "0", credit: values[`credit-${n}`] || "0" })),
+    }), "The draft entry was created.");
+  };
+  const account = (id: string) => accounts.data?.find((a) => a.id === id);
+  const reversed = new Set(entries.data?.map((e) => e.reversal_of_id));
+
+  return (
+    <>
+      <Notice notice={notice} />
+      <Panel title="Accounts" actions={canEdit && (
+        <div style={{ display: "flex", gap: "8px" }}>
+          {canPerform(["owner", "admin"]) && <Button onClick={() => setForm("close")}>Close period</Button>}
+          <Button onClick={() => setForm("account")}>New account</Button>
+        </div>
+      )}>
+        <Loaded state={accounts}>
+          {(list) => <Table empty="Accounts appear with the first posting, or create your own." head={["Code", "Name", "Type", "Currency"]}
+            rows={list.map((a) => ({ key: a.id, cells: [<span key="c" className="mono">{a.code}</span>, a.name, a.account_type, a.currency] }))} />}
+        </Loaded>
+      </Panel>
+      <Panel title="Journal entries" actions={canEdit && <Button primary onClick={() => setForm("entry")}>New entry</Button>}>
+        <Loaded state={entries}>
+          {(list) => (
+            <>
+              <Table
+                empty="No entries yet."
+                head={["Date", "Description", "Lines", "Status", ...(canEdit ? ["Actions"] : [])]}
+                rows={list.map((e) => ({
+                  key: e.id,
+                  cells: [
+                    formatDate(e.entry_date), e.description,
+                    <div key="l" className="text-xs">{e.lines.map((l) => (
+                      <div key={l.id}>{account(l.account_id)?.name || "Account"}: {Number(l.debit) ? `debit ${money(l.debit, account(l.account_id)?.currency || "USD")}` : `credit ${money(l.credit, account(l.account_id)?.currency || "USD")}`}</div>
+                    ))}</div>,
+                    <Status key="s" value={reversed.has(e.id) ? "reversed" : e.status} />,
+                    ...(canEdit ? [
+                      e.status === "draft"
+                        ? <Button key="p" small disabled={busy} onClick={() => submit(() => apiClient.post(`/api/v1/accounting/journal-entries/${e.id}/post`), "The entry is posted.")}>Post</Button>
+                        : e.status === "posted" && !e.reversal_of_id && !reversed.has(e.id) && !e.reference?.includes(":")
+                          ? <Button key="r" small danger disabled={busy} onClick={() => {
+                              if (window.confirm("Post a reversing entry dated today?")) submit(() => apiClient.post(`/api/v1/accounting/journal-entries/${e.id}/reverse`, { entry_date: today() }), "The entry is reversed.");
+                            }}>Reverse</Button>
+                          : "—",
+                    ] : []),
+                  ],
+                }))}
+              />
+              <Latest count={list.length} />
+            </>
+          )}
+        </Loaded>
+      </Panel>
+      {form && (
+        <Modal wide={form === "entry"} title={{ account: "New account", entry: "New journal entry", close: "Close period" }[form]} onClose={() => setForm(null)}>
+          <form onSubmit={save} style={formStyle}>
+            {form === "account" && (
+              <>
+                <Labeled label="Code"><input name="code" required maxLength={50} style={inputStyle} /></Labeled>
+                <Labeled label="Name"><input name="name" required maxLength={255} style={inputStyle} /></Labeled>
+                <Labeled label="Type"><select name="account_type" style={inputStyle}>{["asset", "liability", "equity", "revenue", "expense"].map((t) => <option key={t}>{t}</option>)}</select></Labeled>
+                <Labeled label="Currency"><input name="currency" required pattern="[A-Z]{3}" defaultValue="USD" style={inputStyle} /></Labeled>
+              </>
+            )}
+            {form === "close" && (
+              <Labeled label="Last closed day" hint="Nothing can be posted on or before this day. Leave it empty to open all periods.">
+                <input name="through" type="date" max={today()} style={inputStyle} />
+              </Labeled>
+            )}
+            {form === "entry" && (
+              <>
+                <Labeled label="Date"><input name="entry_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+                <Labeled label="Description"><input name="description" required style={inputStyle} /></Labeled>
+                {lines.map((n) => (
+                  <div key={n} style={{ display: "grid", gridTemplateColumns: "3fr 1fr 1fr", gap: "8px" }}>
+                    <select name={`account-${n}`} aria-label="Account" required style={inputStyle}>
+                      <option value="">Account...</option>
+                      {accounts.data?.map((a) => <option key={a.id} value={a.id}>{a.code} · {a.name}</option>)}
+                    </select>
+                    <input name={`debit-${n}`} aria-label="Debit" placeholder="Debit" type="number" min="0" step="0.01" style={inputStyle} />
+                    <input name={`credit-${n}`} aria-label="Credit" placeholder="Credit" type="number" min="0" step="0.01" style={inputStyle} />
+                  </div>
+                ))}
+                <div><Button onClick={() => setLines([...lines, lines.length + 1])}>Add line</Button></div>
+              </>
+            )}
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Save</Button>
+          </form>
+        </Modal>
+      )}
+    </>
   );
 }

@@ -7,15 +7,19 @@ Hardened Enterprise Token Management:
   - Token blacklist: async Redis backed with thread-safe in-memory fallback
 """
 
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Set
 from uuid import UUID
 
-from jose import JWTError, jwt
+import jwt
+from jwt import PyJWTError as JWTError
 from pydantic import BaseModel, Field
 
 from packages.config.settings import settings
+
+logger = logging.getLogger("auth.tokens")
 
 
 class TokenPayload(BaseModel):
@@ -83,8 +87,8 @@ class TokenBlacklist:
             pool = cls._get_redis_pool()
             r = aioredis.Redis(connection_pool=pool)
             await r.set(f"token_bl:{jti_or_token}", "1", ex=ttl_seconds)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.error("Token revocation could not be stored in Redis: %s", e)
 
     @classmethod
     def is_blacklisted(cls, jti_or_token: str) -> bool:

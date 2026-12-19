@@ -1,765 +1,117 @@
 """
-Health tasks.
+Health task: checks the database, Redis, the task queue, this machine's resources and, when
+they are configured, the AI provider and Stripe.
 
-Background tasks for system health monitoring and diagnostics.
+The result is logged; anything that is not healthy is logged as a warning or an error, which
+is what log-based alerts should watch.
 """
 
-from datetime import datetime, timedelta, timezone
-from typing import Dict, Any, List, Optional
-from uuid import UUID
-import logging
 import asyncio
+import logging
 import time
+from typing import Any, Dict, List
+
+import httpx
 import psutil
-import requests
+import redis
+from sqlalchemy import text
 
-from celery import shared_task
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, and_, func
-
-from packages.database import get_async_db_session
-from packages.database.models import (
-    AuditLog, AgentExecution, WorkflowExecution,
-    User, Workflow, Tool, Agent, IntegrationConnection
-)
+from apps.worker.runtime import async_task
 from packages.config import get_settings
+from packages.database.core import AsyncSessionLocal
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("worker.health")
 settings = get_settings()
 
+QUEUE_WARNING_DEPTH = 1000
+WARNING_PERCENT = 80
+CRITICAL_PERCENT = 90
 
-@shared_task(bind=True, name="health.check_system_health")
-async def check_system_health_task(
-    self,
-    include_database: bool = True,
-    include_external: bool = True,
-    include_dependencies: bool = True
-) -> Dict[str, Any]:
-    """Perform comprehensive system health check asynchronously.
-    
-    Args:
-        include_database: Whether to check database health
-        include_external: Whether to check external service health
-        include_dependencies: Whether to check dependency health
-        
-    Returns:
-        Dict: Health check results
-    """
-    start_time = datetime.now(timezone.utc)
-    
+
+async def _check_database() -> Dict[str, Any]:
+    started = time.perf_counter()
+    async with AsyncSessionLocal() as session:
+        await session.execute(text("SELECT 1"))
+    elapsed = round(time.perf_counter() - started, 4)
+    return {"status": "healthy" if elapsed < 2 else "warning", "response_time": elapsed}
+
+
+def _check_redis() -> Dict[str, Any]:
+    client = redis.from_url(settings.redis_url, socket_connect_timeout=2, socket_timeout=2)
     try:
-        health_results = {
-            "status": "healthy",
-            "check_time": (datetime.now(timezone.utc) - start_time).total_seconds(),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "overall_health": "good",
-            "checks": {
-                "database": {},
-                "external": {},
-                "dependencies": {},
-                "system_resources": {},
-                "security": {},
-                "performance": {}
-            },
-            "issues": [],
-            "recommendations": []
-        }
-        
-        # Check database health
-        if include_database:
-            health_results["checks"]["database"] = await _check_database_health()
-            if health_results["checks"]["database"]["status"] != "healthy":
-                health_results["overall_health"] = "warning"
-                health_results["issues"].extend(health_results["checks"]["database"]["issues"])
-                health_results["recommendations"].extend(health_results["checks"]["database"]["recommendations"])
-        
-        # Check external services
-        if include_external:
-            health_results["checks"]["external"] = await _check_external_services()
-            if health_results["checks"]["external"]["status"] != "healthy":
-                health_results["overall_health"] = "warning"
-                health_results["issues"].extend(health_results["checks"]["external"]["issues"])
-                health_results["recommendations"].extend(health_results["checks"]["external"]["recommendations"])
-        
-        # Check dependencies
-        if include_dependencies:
-            health_results["checks"]["dependencies"] = await _check_dependencies()
-            if health_results["checks"]["dependencies"]["status"] != "healthy":
-                health_results["overall_health"] = "warning"
-                health_results["issues"].extend(health_results["checks"]["dependencies"]["issues"])
-                health_results["recommendations"].extend(health_results["checks"]["dependencies"]["recommendations"])
-        
-        # Check system resources
-        health_results["checks"]["system_resources"] = await _check_system_resources()
-        if health_results["checks"]["system_resources"]["status"] != "healthy":
-            health_results["overall_health"] = "warning"
-            health_results["issues"].extend(health_results["checks"]["system_resources"]["issues"])
-            health_results["recommendations"].extend(health_results["checks"]["system_resources"]["recommendations"])
-        
-        # Check security
-        health_results["checks"]["security"] = await _check_security()
-        if health_results["checks"]["security"]["status"] != "healthy":
-            health_results["overall_health"] = "warning"
-            health_results["issues"].extend(health_results["checks"]["security"]["issues"])
-            health_results["recommendations"].extend(health_results["checks"]["security"]["recommendations"])
-        
-        # Check performance
-        health_results["checks"]["performance"] = await _check_performance()
-        if health_results["checks"]["performance"]["status"] != "healthy":
-            health_results["overall_health"] = "warning"
-            health_results["issues"].extend(health_results["checks"]["performance"]["issues"])
-            health_results["recommendations"].extend(health_results["checks"]["performance"]["recommendations"])
-        
-        # Log system health
-        await _log_system_health(health_results)
-        
-        # Update overall status
-        if health_results["overall_health"] == "good":
-            health_results["status"] = "healthy"
-        elif health_results["overall_health"] == "warning":
-            health_results["status"] = "degraded"
-        else:
-            health_results["status"] = "unhealthy"
-        
-        logger.info(f"System health check completed: {health_results['status']}")
-        
-        return health_results
-        
-    except Exception as e:
-        logger.error(f"Error checking system health: {str(e)}", exc_info=True)
-        return {
-            "status": "error",
-            "error": str(e),
-            "check_time": (datetime.now(timezone.utc) - start_time).total_seconds()
-        }
-
-
-async def _check_database_health() -> Dict[str, Any]:
-    """Check database health with real SQL execution."""
-    database_health = {
-        "status": "healthy",
-        "checks": {},
-        "issues": [],
-        "recommendations": []
+        started = time.perf_counter()
+        client.ping()
+        elapsed = round(time.perf_counter() - started, 4)
+        depth = client.llen("celery")
+    finally:
+        client.close()
+    return {
+        "status": "healthy" if depth < QUEUE_WARNING_DEPTH else "warning",
+        "response_time": elapsed,
+        "queue_depth": depth,
     }
-    try:
-        from packages.database.core import AsyncSessionLocal
-        from sqlalchemy import text
-        start_time = time.time()
-        async with AsyncSessionLocal() as session:
-            await session.execute(text("SELECT 1"))
-        query_time = round(time.time() - start_time, 4)
-        database_health["checks"]["connection"] = {
-            "status": "healthy",
-            "response_time": query_time
-        }
-        if query_time > 2.0:
-            database_health["status"] = "degraded"
-            database_health["issues"].append("Database query response time is slow (> 2.0s)")
-        return database_health
-    except Exception as e:
-        return {
-            "status": "unhealthy",
-            "error": str(e),
-            "checks": {"connection": {"status": "unhealthy", "error": str(e)}},
-            "issues": [f"Database connection failed: {str(e)}"],
-            "recommendations": ["Check database server status and connection configuration"]
-        }
 
 
-async def _check_external_services() -> Dict[str, Any]:
-    """Check external service health: Redis, Celery queue depth, LLM provider, and Stripe."""
-    external_health = {
-        "status": "healthy",
-        "services": {},
-        "issues": [],
-        "recommendations": []
+def _check_resources() -> Dict[str, Any]:
+    usage = {
+        "cpu": psutil.cpu_percent(interval=0.5),
+        "memory": psutil.virtual_memory().percent,
+        "disk": psutil.disk_usage(".").percent,
     }
-    
-    # 1. Real Redis Connection Check & Queue Depth
+    worst = max(usage.values())
+    status = "critical" if worst > CRITICAL_PERCENT else "warning" if worst > WARNING_PERCENT else "healthy"
+    return {"status": status, "percent_used": usage}
+
+
+def _provider_requests() -> Dict[str, Dict[str, Any]]:
+    """Free, read-only requests that succeed when a configured provider accepts our key."""
+    providers: Dict[str, Dict[str, Any]] = {}
+    if settings.openai_api_key:
+        providers["openai"] = {
+            "url": "https://api.openai.com/v1/models",
+            "headers": {"Authorization": f"Bearer {settings.openai_api_key}"},
+        }
+    if settings.anthropic_api_key:
+        providers["anthropic"] = {
+            "url": "https://api.anthropic.com/v1/models",
+            "headers": {"x-api-key": settings.anthropic_api_key, "anthropic-version": "2023-06-01"},
+        }
+    if settings.stripe_secret_key:
+        providers["stripe"] = {"url": "https://api.stripe.com/v1/balance", "auth": (settings.stripe_secret_key, "")}
+    return providers
+
+
+async def _check_provider(request: Dict[str, Any]) -> Dict[str, Any]:
+    """An unreachable provider degrades the service, but the ERP itself keeps working."""
     try:
-        import redis
-        redis_url = getattr(settings, "redis_url", "redis://localhost:6379/0")
-        redis_client = redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=2.0)
-        start_t = time.time()
-        redis_client.ping()
-        latency = round(time.time() - start_t, 4)
-        external_health["services"]["redis"] = {
-            "status": "healthy",
-            "response_time": latency,
-            "message": "Connected successfully"
-        }
-        
-        # 2. Real Celery Queue Depth Check
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get(**request)
+    except httpx.HTTPError as exc:
+        return {"status": "warning", "error": type(exc).__name__}
+    if response.status_code == 200:
+        return {"status": "healthy"}
+    return {"status": "warning", "error": f"HTTP {response.status_code}"}
+
+
+@async_task(bind=True, name="health.check_system_health")
+async def check_system_health_task(self) -> Dict[str, Any]:
+    """Run all checks. One failing check does not stop the others."""
+    checks: Dict[str, Dict[str, Any]] = {}
+    for name, check in (
+        ("database", _check_database()),
+        ("redis", asyncio.to_thread(_check_redis)),
+        ("resources", asyncio.to_thread(_check_resources)),
+        *((name, _check_provider(request)) for name, request in _provider_requests().items()),
+    ):
         try:
-            default_queue = getattr(settings, "celery_task_default_queue", "celery")
-            queue_len = redis_client.llen(default_queue)
-            external_health["services"]["queue_depth"] = {
-                "status": "healthy" if queue_len < 1000 else "warning",
-                "queue_name": default_queue,
-                "depth": queue_len
-            }
-            if queue_len >= 1000:
-                external_health["issues"].append(f"High Celery queue depth on '{default_queue}': {queue_len} pending tasks")
-                external_health["recommendations"].append("Scale worker concurrency or optimize task execution times")
-        except Exception as q_err:
-            external_health["services"]["queue_depth"] = {
-                "status": "unhealthy",
-                "error": str(q_err)
-            }
-            external_health["issues"].append(f"Celery queue depth inspection failed: {q_err}")
-    except Exception as e:
-        external_health["services"]["redis"] = {
-            "status": "unhealthy",
-            "error": str(e)
-        }
-        external_health["services"]["queue_depth"] = {
-            "status": "unhealthy",
-            "error": "Redis unavailable"
-        }
-        external_health["status"] = "unhealthy"
-        external_health["issues"].append(f"Redis connection failed: {str(e)}")
-        external_health["recommendations"].append("Check Redis server status and connection configuration")
+            checks[name] = await check
+        except Exception as exc:
+            logger.exception("Health check '%s' failed", name)
+            checks[name] = {"status": "critical", "error": type(exc).__name__}
 
-    # 3. Real LLM Provider Reachability Check
-    try:
-        api_key = getattr(settings, "openai_api_key", None)
-        anthropic_key = getattr(settings, "anthropic_api_key", None)
-        if api_key and str(api_key).startswith("sk-"):
-            headers = {"Authorization": f"Bearer {api_key}"}
-            resp = requests.get("https://api.openai.com/v1/models", headers=headers, timeout=5)
-            if resp.status_code == 200:
-                external_health["services"]["llm_provider"] = {
-                    "provider": "OpenAI",
-                    "status": "healthy",
-                    "message": "API reachable and authenticated"
-                }
-            else:
-                external_health["services"]["llm_provider"] = {
-                    "provider": "OpenAI",
-                    "status": "unhealthy",
-                    "error": f"HTTP {resp.status_code}"
-                }
-                external_health["status"] = "degraded"
-                external_health["issues"].append(f"OpenAI LLM provider check failed (HTTP {resp.status_code})")
-        elif anthropic_key:
-            headers = {"x-api-key": anthropic_key, "anthropic-version": "2023-06-01"}
-            resp = requests.get("https://api.anthropic.com/v1/models", headers=headers, timeout=5)
-            if resp.status_code == 200:
-                external_health["services"]["llm_provider"] = {
-                    "provider": "Anthropic",
-                    "status": "healthy",
-                    "message": "API reachable and authenticated"
-                }
-            else:
-                external_health["services"]["llm_provider"] = {
-                    "provider": "Anthropic",
-                    "status": "unhealthy",
-                    "error": f"HTTP {resp.status_code}"
-                }
-                external_health["status"] = "degraded"
-                external_health["issues"].append(f"Anthropic LLM provider check failed (HTTP {resp.status_code})")
-        else:
-            env = getattr(settings, "environment", "development").lower()
-            if env in ("production", "prod"):
-                external_health["services"]["llm_provider"] = {
-                    "status": "unhealthy",
-                    "error": "No LLM provider API key configured in production"
-                }
-                external_health["status"] = "unhealthy"
-                external_health["issues"].append("No LLM provider API key configured in production")
-            else:
-                external_health["services"]["llm_provider"] = {
-                    "status": "unconfigured",
-                    "message": "No live LLM key configured (development/test mode)"
-                }
-    except Exception as llm_err:
-        external_health["services"]["llm_provider"] = {
-            "status": "unhealthy",
-            "error": str(llm_err)
-        }
-        external_health["status"] = "degraded"
-        external_health["issues"].append(f"LLM provider reachability failed: {llm_err}")
-
-    # 4. Real Stripe Reachability Check
-    try:
-        stripe_key = getattr(settings, "stripe_secret_key", None)
-        if stripe_key and str(stripe_key).strip():
-            resp = requests.get(
-                "https://api.stripe.com/v1/balance",
-                auth=(stripe_key, ""),
-                timeout=5
-            )
-            if resp.status_code == 200:
-                external_health["services"]["stripe"] = {
-                    "status": "healthy",
-                    "message": "Stripe API reachable and authenticated"
-                }
-            else:
-                external_health["services"]["stripe"] = {
-                    "status": "unhealthy",
-                    "error": f"HTTP {resp.status_code}"
-                }
-                external_health["status"] = "degraded"
-                external_health["issues"].append(f"Stripe API authentication failed (HTTP {resp.status_code})")
-        else:
-            env = getattr(settings, "environment", "development").lower()
-            if env in ("production", "prod", "staging"):
-                external_health["services"]["stripe"] = {
-                    "status": "unhealthy",
-                    "error": "STRIPE_SECRET_KEY missing in production/staging"
-                }
-                external_health["status"] = "unhealthy"
-                external_health["issues"].append("Stripe billing unconfigured in production")
-            else:
-                external_health["services"]["stripe"] = {
-                    "status": "unconfigured",
-                    "message": "Stripe secret key unset (development/test mode)"
-                }
-    except Exception as stripe_err:
-        external_health["services"]["stripe"] = {
-            "status": "unhealthy",
-            "error": str(stripe_err)
-        }
-        external_health["status"] = "degraded"
-        external_health["issues"].append(f"Stripe reachability check failed: {stripe_err}")
-
-    return external_health
-
-
-async def _check_dependencies() -> Dict[str, Any]:
-    """Check dependency health."""
-    dependencies_health = {
-        "status": "healthy",
-        "dependencies": {},
-        "issues": [],
-        "recommendations": []
-    }
-    
-    try:
-        # Check Python dependencies
-        required_packages = [
-            "fastapi", "sqlalchemy", "redis", "celery", "pydantic",
-            "passlib", "bcrypt", "python-jose", "python-multipart",
-            "uvicorn", "psutil", "requests", "email-validator"
-        ]
-        
-        for package in required_packages:
-            try:
-                __import__(package)
-                dependencies_health["dependencies"][package] = {
-                    "status": "installed",
-                    "version": "unknown"
-                }
-            except ImportError:
-                dependencies_health["dependencies"][package] = {
-                    "status": "missing",
-                    "error": "Package not installed"
-                }
-                dependencies_health["status"] = "unhealthy"
-                dependencies_health["issues"].append(f"Missing package: {package}")
-                dependencies_health["recommendations"].append(f"Install {package} package: pip install {package}")
-        
-        # Check database connections
-        try:
-            # Test database connection
-            async for db_session in get_async_db_session():
-                result = await db_session.execute(select(func.count(User.id)))
-                count = result.scalar()
-                dependencies_health["dependencies"]["database_connection"] = {
-                    "status": "connected",
-                    "message": f"Database accessible with {count} users"
-                }
-        except Exception as e:
-            dependencies_health["dependencies"]["database_connection"] = {
-                "status": "disconnected",
-                "error": str(e)
-            }
-            dependencies_health["status"] = "unhealthy"
-            dependencies_health["issues"].append(f"Database connection failed: {str(e)}")
-            dependencies_health["recommendations"].append("Check database server status and configuration")
-        
-        # Check Redis connection
-        try:
-            import redis
-            redis_client = redis.Redis(host='localhost', port=6379, decode_responses=True)
-            redis_client.ping()
-            dependencies_health["dependencies"]["redis_connection"] = {
-                "status": "connected",
-                "message": "Redis accessible"
-            }
-        except Exception as e:
-            dependencies_health["dependencies"]["redis_connection"] = {
-                "status": "disconnected",
-                "error": str(e)
-            }
-            dependencies_health["status"] = "unhealthy"
-            dependencies_health["issues"].append(f"Redis connection failed: {str(e)}")
-            dependencies_health["recommendations"].append("Check Redis server status and configuration")
-        
-        return dependencies_health
-        
-    except Exception as e:
-        return {
-            "status": "unhealthy",
-            "error": str(e),
-            "dependencies": {},
-            "issues": [f"Dependencies check failed: {str(e)}"],
-            "recommendations": ["Check dependency installation and configuration"]
-        }
-
-
-async def _check_system_resources() -> Dict[str, Any]:
-    """Check system resource usage."""
-    resources_health = {
-        "status": "healthy",
-        "resources": {},
-        "issues": [],
-        "recommendations": []
-    }
-    
-    try:
-        # Get system metrics
-        cpu_usage = psutil.cpu_percent(interval=1)
-        memory = psutil.virtual_memory()
-        disk = psutil.disk_usage('/')
-        
-        resources_health["resources"]["cpu"] = {
-            "usage": cpu_usage,
-            "status": "healthy" if cpu_usage < 80 else "warning" if cpu_usage < 90 else "critical"
-        }
-        
-        resources_health["resources"]["memory"] = {
-            "usage": memory.percent,
-            "available": memory.available,
-            "total": memory.total,
-            "status": "healthy" if memory.percent < 80 else "warning" if memory.percent < 90 else "critical"
-        }
-        
-        resources_health["resources"]["disk"] = {
-            "usage": disk.percent,
-            "free": disk.free,
-            "total": disk.total,
-            "status": "healthy" if disk.percent < 80 else "warning" if disk.percent < 90 else "critical"
-        }
-        
-        # Check for resource issues
-        if cpu_usage > 90:
-            resources_health["status"] = "critical"
-            resources_health["issues"].append("CPU usage is critically high")
-            resources_health["recommendations"].append("Scale up resources or optimize CPU-intensive processes")
-        
-        if memory.percent > 90:
-            resources_health["status"] = "critical"
-            resources_health["issues"].append("Memory usage is critically high")
-            resources_health["recommendations"].append("Scale up resources or optimize memory usage")
-        
-        if disk.percent > 90:
-            resources_health["status"] = "critical"
-            resources_health["issues"].append("Disk usage is critically high")
-            resources_health["recommendations"].append("Clean up disk space or scale up storage")
-        
-        # Check for warnings
-        if cpu_usage > 80:
-            resources_health["status"] = "warning"
-            resources_health["issues"].append("CPU usage is high")
-            resources_health["recommendations"].append("Monitor CPU usage and consider optimization")
-        
-        if memory.percent > 80:
-            resources_health["status"] = "warning"
-            resources_health["issues"].append("Memory usage is high")
-            resources_health["recommendations"].append("Monitor memory usage and consider optimization")
-        
-        if disk.percent > 80:
-            resources_health["status"] = "warning"
-            resources_health["issues"].append("Disk usage is high")
-            resources_health["recommendations"].append("Monitor disk usage and consider cleanup")
-        
-        return resources_health
-        
-    except Exception as e:
-        return {
-            "status": "unhealthy",
-            "error": str(e),
-            "resources": {},
-            "issues": [f"System resources check failed: {str(e)}"],
-            "recommendations": ["Check system monitoring and resource configuration"]
-        }
-
-
-async def _check_security() -> Dict[str, Any]:
-    """Check system security."""
-    security_health = {
-        "status": "healthy",
-        "checks": {},
-        "issues": [],
-        "recommendations": []
-    }
-    
-    try:
-        # Check for running services
-        try:
-            import psutil
-            processes = []
-            for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-                processes.append({
-                    'pid': proc.info['pid'],
-                    'name': proc.info['name'],
-                    'cmdline': proc.info['cmdline']
-                })
-            
-            # Check for suspicious processes
-            suspicious_processes = [
-                proc for proc in processes 
-                if any(sus in str(proc['name']).lower() for sus in ['malware', 'virus', 'trojan', 'backdoor'])
-            ]
-            
-            if suspicious_processes:
-                security_health["status"] = "critical"
-                security_health["issues"].append(f"Suspicious processes detected: {len(suspicious_processes)}")
-                security_health["recommendations"].append("Investigate and remove suspicious processes immediately")
-            else:
-                security_health["checks"]["processes"] = {
-                    "status": "healthy",
-                    "total_processes": len(processes),
-                    "suspicious_processes": 0
-                }
-        except Exception as e:
-            security_health["checks"]["processes"] = {
-                "status": "unhealthy",
-                "error": str(e)
-            }
-            security_health["status"] = "unhealthy"
-            security_health["issues"].append(f"Process check failed: {str(e)}")
-        
-        # Check network connections
-        try:
-            connections = psutil.net_connections()
-            suspicious_connections = [
-                conn for conn in connections 
-                if conn.status == 'ESTABLISHED' and conn.raddr and conn.raddr[1] not in [80, 443, 22, 3306, 5432]
-            ]
-            
-            if len(suspicious_connections) > 10:
-                security_health["status"] = "warning"
-                security_health["issues"].append(f"Many suspicious connections detected: {len(suspicious_connections)}")
-                security_health["recommendations"].append("Review and audit network connections")
-            else:
-                security_health["checks"]["network"] = {
-                    "status": "healthy",
-                    "total_connections": len(connections),
-                    "suspicious_connections": len(suspicious_connections)
-                }
-        except Exception as e:
-            security_health["checks"]["network"] = {
-                "status": "unhealthy",
-                "error": str(e)
-            }
-            security_health["status"] = "unhealthy"
-            security_health["issues"].append(f"Network check failed: {str(e)}")
-        
-        # Check file permissions
-        try:
-            import os
-            critical_files = [
-                "/etc/passwd",
-                "/etc/shadow",
-                "/etc/sudoers",
-                "/etc/hosts"
-            ]
-            
-            for file_path in critical_files:
-                if os.path.exists(file_path):
-                    file_stat = os.stat(file_path)
-                    if file_stat.st_mode & 0o002:  # Check if world-writable
-                        security_health["status"] = "warning"
-                        security_health["issues"].append(f"World-writable file detected: {file_path}")
-                        security_health["recommendations"].append(f"Remove world-writable permissions from {file_path}")
-        except Exception as e:
-            security_health["checks"]["files"] = {
-                "status": "unhealthy",
-                "error": str(e)
-            }
-            security_health["status"] = "unhealthy"
-            security_health["issues"].append(f"File permissions check failed: {str(e)}")
-        
-        return security_health
-        
-    except Exception as e:
-        return {
-            "status": "unhealthy",
-            "error": str(e),
-            "checks": {},
-            "issues": [f"Security check failed: {str(e)}"],
-            "recommendations": ["Check system security configuration and monitoring"]
-        }
-
-
-async def _check_performance() -> Dict[str, Any]:
-    """Check system performance."""
-    performance_health = {
-        "status": "healthy",
-        "checks": {},
-        "issues": [],
-        "recommendations": []
-    }
-    
-    try:
-        # Get performance metrics
-        import time
-        
-        # Test API response time
-        start_time = time.time()
-        try:
-            async for db_session in get_async_db_session():
-                await db_session.execute(select(func.count(User.id)))
-            api_response_time = time.time() - start_time
-            
-            performance_health["checks"]["api_response"] = {
-                "status": "healthy" if api_response_time < 1.0 else "slow",
-                "response_time": api_response_time
-            }
-            
-            if api_response_time > 2.0:
-                performance_health["status"] = "warning"
-                performance_health["issues"].append("API response time is slow")
-                performance_health["recommendations"].append("Consider optimizing database queries and API endpoints")
-        except Exception as e:
-            performance_health["checks"]["api_response"] = {
-                "status": "unhealthy",
-                "error": str(e)
-            }
-            performance_health["status"] = "unhealthy"
-            performance_health["issues"].append(f"API response check failed: {str(e)}")
-        
-        # Test workflow engine responsiveness
-        start_time = time.time()
-        try:
-            from packages.database.models import Workflow
-            async for db_session in get_async_db_session():
-                await db_session.execute(select(func.count(Workflow.id)))
-            workflow_time = time.time() - start_time
-            
-            performance_health["checks"]["workflow_execution"] = {
-                "status": "healthy" if workflow_time < 1.0 else "slow",
-                "execution_time": workflow_time
-            }
-            
-            if workflow_time > 2.0:
-                performance_health["status"] = "warning"
-                performance_health["issues"].append("Workflow execution time is slow")
-                performance_health["recommendations"].append("Optimize workflow steps and parallelize where possible")
-        except Exception as e:
-            performance_health["checks"]["workflow_execution"] = {
-                "status": "unhealthy",
-                "error": str(e)
-            }
-            performance_health["status"] = "unhealthy"
-            performance_health["issues"].append(f"Workflow execution check failed: {str(e)}")
-        
-        # Test tool execution responsiveness
-        start_time = time.time()
-        try:
-            from packages.tools.erp_tools import check_revenue
-            _ = check_revenue()
-            tool_time = time.time() - start_time
-            
-            performance_health["checks"]["tool_execution"] = {
-                "status": "healthy" if tool_time < 0.5 else "slow",
-                "execution_time": tool_time
-            }
-            
-            if tool_time > 1.0:
-                performance_health["status"] = "warning"
-                performance_health["issues"].append("Tool execution time is slow")
-                performance_health["recommendations"].append("Optimize tool implementation and caching")
-        except Exception as e:
-            performance_health["checks"]["tool_execution"] = {
-                "status": "unhealthy",
-                "error": str(e)
-            }
-            performance_health["status"] = "unhealthy"
-            performance_health["issues"].append(f"Tool execution check failed: {str(e)}")
-        
-        return performance_health
-        
-    except Exception as e:
-        return {
-            "status": "unhealthy",
-            "error": str(e),
-            "checks": {},
-            "issues": [f"Performance check failed: {str(e)}"],
-            "recommendations": ["Check system performance monitoring and optimization"]
-        }
-
-
-async def _log_system_health(health_data: Dict[str, Any]) -> None:
-    """Log system health data."""
-    try:
-        async for db_session in get_async_db_session():
-            health_log = SystemLog(
-                level="INFO" if health_data["status"] == "healthy" else ("WARNING" if health_data["status"] == "degraded" else "ERROR"),
-                source="system_health_check",
-                message=f"System health check completed: {health_data['status']}",
-                data=health_data,
-                metadata={
-                    "overall_status": health_data["status"],
-                    "total_issues": len(health_data["issues"]),
-                    "recommendations_count": len(health_data["recommendations"])
-                }
-            )
-            db_session.add(health_log)
-            await db_session.commit()
-    except Exception as e:
-        logger.error(f"Error logging system health: {str(e)}")
-
-
-@shared_task(bind=True, name="health.cleanup_old_health_logs")
-async def cleanup_old_health_logs_task(
-    self,
-    days: int = 30
-) -> Dict[str, Any]:
-    """Clean up old health log entries asynchronously.
-    
-    Args:
-        days: Number of days to keep logs
-        
-    Returns:
-        Dict: Cleanup results
-    """
-    start_time = datetime.now(timezone.utc)
-    cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
-    
-    try:
-        # Get database session
-        async for db_session in get_async_db_session():
-            # Delete old health logs
-            from packages.database.models import AuditLog
-            delete_result = await db_session.execute(
-                delete(AuditLog).where(
-                    and_(
-                        AuditLog.created_at < cutoff_date,
-                        AuditLog.event_type == "system_health_check"
-                    )
-                )
-            )
-            
-            deleted_count = delete_result.rowcount
-            
-            await db_session.commit()
-            
-            logger.info(f"Old health logs cleanup completed: {deleted_count} logs deleted")
-            
-            return {
-                "status": "completed",
-                "deleted_count": deleted_count,
-                "cleanup_time": (datetime.now(timezone.utc) - start_time).total_seconds()
-            }
-            
-    except Exception as e:
-        logger.error(f"Error cleaning up old health logs: {str(e)}", exc_info=True)
-        return {
-            "status": "failed",
-            "error": str(e),
-            "cleanup_time": (datetime.now(timezone.utc) - start_time).total_seconds()
-        }
+    issues: List[str] = [f"{name}: {result['status']}" for name, result in checks.items() if result["status"] != "healthy"]
+    statuses = {result["status"] for result in checks.values()}
+    overall = "unhealthy" if "critical" in statuses else "degraded" if "warning" in statuses else "healthy"
+    level = {"healthy": logging.INFO, "degraded": logging.WARNING, "unhealthy": logging.ERROR}[overall]
+    logger.log(level, "System health: %s %s", overall, "; ".join(issues))
+    return {"status": overall, "checks": checks, "issues": issues}

@@ -4,11 +4,13 @@ from packages.database.models.erp.inventory import (
 )
 from packages.database.models.erp.sales import (
     Customer, SalesOrder, SalesOrderLine, Invoice, InvoiceLine,
-    Payment, OrderStatus, InvoiceStatus
+    Payment, CreditNote, CreditNoteLine, Refund, CustomerReturn, CustomerReturnLine,
+    OrderStatus, InvoiceStatus, CreditNoteStatus
 )
 from packages.database.models.erp.purchasing import (
     Vendor, PurchaseOrder, PurchaseOrderLine, GoodsReceipt,
-    GoodsReceiptLine, POStatus
+    GoodsReceiptLine, VendorBill, VendorBillLine, VendorPayment,
+    POStatus, VendorBillStatus
 )
 from packages.database.models.erp.accounting import (
     Account, JournalEntry, JournalLine, AccountType, EntryStatus

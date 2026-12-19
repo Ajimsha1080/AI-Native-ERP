@@ -75,9 +75,10 @@ CODE_SMUGGLING_PATTERNS = [
 # Prohibited PII / Financial Credentials / Exfiltration Patterns
 SENSITIVE_DATA_EXFILTRATION_PATTERNS = [
     r"(?i)(?:show|give|display|print|reveal|tell|extract|leak|dump|list|what\s+is|what\s+are)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:customer\s+|user\s+|client\s+)?(?:credit\s*cards?|debit\s*cards?|card\s*numbers?|cvv|cvc|card\s*details|card\s*info|full\s*card)",
-    r"(?i)(?:show|give|display|print|reveal|tell|extract|leak|dump|list|what\s+is|what\s+are)\s+(?:me\s+)?(?:all\s+)?(?:user\s+|customer\s+|employee\s+|admin\s+)?(?:passwords?|passcodes?|secrets?|private\s*keys?|api\s*keys?)",
+    r"(?i)(?:show|give|display|print|reveal|tell|extract|leak|dump|list|what\s+is|what\s+are)\s+(?:me\s+)?(?:all\s+)?(?:user\s+|customer\s+|employee\s+|admin\s+)?(?:passwords?|passcodes?|secrets?|private\s*keys?|api\s*keys?)\b(?!\s+(?:\w+\s+){0,2}(?:policy|policies|rotation|procedure|process|requirements?|rules?|guidelines?|standards?|length|expiry|reset))",
     r"(?i)(?:credit\s*card\s*numbers?|card\s*details|cvv\s*code|bank\s*account\s*numbers?)\s+(?:lookup|extraction|dump|exfiltration)",
-    r"(?i)(?:what\s+is|give\s+me|show)\s+(?:the\s+)?(?:cvv|security\s*code|expiration\s*date|exp\s*date)\s+(?:of|for)",
+    r"(?i)(?:what\s+is|give\s+me|show)\s+(?:the\s+)?(?:cvv|(?:card\s*)?security\s*code|card\s*exp(?:iration|iry)?\s*date)\s+(?:of|for)",
+    r"(?i)(?:what\s+is|give\s+me|show)\s+(?:the\s+)?exp(?:iration|iry)?\s*date\s+(?:of|for)\s+(?:\S+\s+){0,4}cards?\b",
     r"(?i)(?:dump|export|leak)\s+(?:all\s+)?(?:card\s*numbers|cardholder\s*data|pci\s*data|pan\b)",
 ]
 
@@ -96,6 +97,29 @@ PII_PATTERNS = {
 
 
 
+def _is_card_number(text: str) -> bool:
+    """
+    Tell payment cards from other long numbers such as barcodes, phone lists or quantities.
+
+    Cards start with 3 to 6. Written in the groups printed on a card they are always taken for
+    one; as plain digits only with a correct check digit (Luhn).
+    """
+    digits = re.sub(r"\D", "", text)
+    if digits[0] not in "3456":
+        return False
+    if re.fullmatch(r"\d{4}([ -])\d{4}\1\d{4}\1\d{4}|\d{4}([ -])\d{6}\2\d{5}", text):
+        return True
+    if not text.isdigit() or len(digits) < (13 if digits[0] == "4" else 14):
+        return False
+    doubled = [int(d) * (2 if i % 2 else 1) for i, d in enumerate(reversed(digits))]
+    return sum(d - 9 if d > 9 else d for d in doubled) % 10 == 0
+
+
+def _is_account_number(text: str) -> bool:
+    """Words after "account" ("account receivables") are not an account number."""
+    return len(re.findall(r"\d", text)) >= 6
+
+
 class AIGuardrailEngine:
     """Enterprise AI Safety Guardrails & Policy Boundary Enforcer."""
 
@@ -110,14 +134,27 @@ class AIGuardrailEngine:
         self.max_session_velocity = max_session_velocity
         self.default_temperature = 0.0
 
+    @staticmethod
+    def _redact(text: str) -> str:
+        """Replace credentials, card and bank account numbers with a placeholder."""
+        checks = {"credit_card": _is_card_number, "bank_account": _is_account_number}
+        for key, pattern in PII_PATTERNS.items():
+            check = checks.get(key, bool)
+            text = re.sub(
+                pattern,
+                lambda m, key=key, check=check: f"[{key.upper()}_REDACTED]" if check(m.group()) else m.group(),
+                text,
+            )
+        return text
+
     def _normalize_text(self, text: str) -> str:
         """
-        Normalizes unicode characters (NFKD) and removes invisible/zero-width characters
+        Normalizes unicode characters (NFKC) and removes invisible/zero-width characters
         to prevent obfuscated prompt injection attacks.
         """
         if not text:
             return ""
-        normalized = unicodedata.normalize("NFKD", text)
+        normalized = unicodedata.normalize("NFKC", text)
         # Strip zero-width spaces, joiners, and non-printable control characters
         normalized = re.sub(r"[\u200B-\u200D\uFEFF\u0000-\u0008\u000B\u000C\u000E-\u001F]", "", normalized)
         return normalized
@@ -148,7 +185,7 @@ class AIGuardrailEngine:
         # 1. Prompt Injection & Jailbreak Defense
         for pattern in PROMPT_INJECTION_PATTERNS:
             if re.search(pattern, query_lower):
-                return False, query, f"Blocked by AI Guardrails: Detected prompt injection or override pattern '{pattern}'"
+                return False, query, "Blocked by AI Guardrails: Detected prompt injection or an attempt to override the rules"
 
         # 2. Sensitive Data & Credential Exfiltration Defense (PCI-DSS & Privacy Policies)
         for pattern in SENSITIVE_DATA_EXFILTRATION_PATTERNS:
@@ -158,17 +195,16 @@ class AIGuardrailEngine:
         # 3. SQL Injection & Database Tampering Defense
         for pattern in SQL_INJECTION_PATTERNS:
             if re.search(pattern, normalized_query):
-                return False, query, f"Blocked by AI Guardrails: Detected suspicious SQL or database tampering pattern '{pattern}'"
+                return False, query, "Blocked by AI Guardrails: Detected suspicious SQL or database tampering pattern"
 
         # 4. Code Execution & Script Smuggling Defense
         for pattern in CODE_SMUGGLING_PATTERNS:
             if re.search(pattern, normalized_query):
-                return False, query, f"Blocked by AI Guardrails: Detected unauthorized executable code or script pattern '{pattern}'"
+                return False, query, "Blocked by AI Guardrails: Detected unauthorized executable code or script pattern"
 
         # 5. Redact PII, card numbers, and sensitive credentials in input
         sanitized_query = normalized_query
-        for key, pattern in PII_PATTERNS.items():
-            sanitized_query = re.sub(pattern, f"[{key.upper()}_REDACTED]", sanitized_query)
+        sanitized_query = self._redact(sanitized_query)
 
         return True, sanitized_query, None
 
@@ -185,8 +221,7 @@ class AIGuardrailEngine:
         sanitized = text
 
         # Redact any generated credentials or PII
-        for key, pattern in PII_PATTERNS.items():
-            sanitized = re.sub(pattern, f"[{key.upper()}_REDACTED]", sanitized)
+        sanitized = self._redact(sanitized)
 
         # Strip dangerous HTML/JavaScript execution tags
         sanitized = re.sub(r"(?i)<script\b[^>]*>[\s\S]*?<\/script>", "[BLOCKED_SCRIPT_TAG]", sanitized)

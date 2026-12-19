@@ -50,7 +50,7 @@ resource "aws_lb_target_group" "web_tg" {
 
   health_check {
     enabled             = true
-    path                = "/api/health"
+    path                = "/login"
     port                = "3000"
     protocol            = "HTTP"
     matcher             = "200"
@@ -96,7 +96,8 @@ resource "aws_lb_listener" "https" {
   }
 }
 
-# Routing Rule: Direct /api/* and /metrics to FastAPI Target Group
+# Routing Rule: the versioned API goes to FastAPI. /api/auth/* are handlers of the web app
+# (they set the session cookies), so they must stay with the default action.
 resource "aws_lb_listener_rule" "api_routing" {
   listener_arn = aws_lb_listener.https.arn
   priority     = 10
@@ -108,7 +109,7 @@ resource "aws_lb_listener_rule" "api_routing" {
 
   condition {
     path_pattern {
-      values = ["/api/*", "/docs", "/redoc", "/openapi.json", "/metrics", "/health", "/ready"]
+      values = ["/api/v1/*", "/metrics", "/health", "/ready"]
     }
   }
 }

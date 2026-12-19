@@ -33,7 +33,7 @@ AI-Native-ERP Inc. ("Company", "We", "Us") is committed to protecting the privac
 Under GDPR (Articles 15-22), users have fundamental rights regarding their personal data:
 
 1. **Right of Access & Portability (Article 20)**: Users may request a machine-readable export of their personal profile, memberships, and audit trails via `GET /api/v1/users/me/export`. Organization Owners may export complete tenant records via `GET /api/v1/organizations/{id}/export`.
-2. **Right to Erasure / Right to be Forgotten (Article 17)**: Users may initiate self-deletion via `DELETE /api/v1/users/me`. This permanently deactivates credentials and anonymizes personal identifying information (e.g., `anonymized_xyz@deleted.local`).
+2. **Right to Erasure / Right to be Forgotten (Article 17)**: Users may initiate personal account anonymization via `DELETE /api/v1/users/me`. Organization Owners may close a workspace via `POST /api/v1/compliance/delete-account` or `DELETE /api/v1/organizations/{id}`, which revokes access immediately and permanently erases organization data, uploaded files, and cached data after 30 days.
 3. **Right to Rectification (Article 16)**: Users may update their name, email, or settings at any time.
 
 ---

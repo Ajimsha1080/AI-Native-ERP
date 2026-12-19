@@ -2,19 +2,30 @@
 Accounting REST API routes.
 """
 
-from typing import List, Optional
+from datetime import date
+from typing import Annotated, List, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 
+from sqlalchemy import select
+
 from packages.database.tenant_context import TenantDB
-from packages.auth.dependencies import CurrentUser, require_role
+from packages.auth.dependencies import CurrentUser, UserTokenPayload, require_min_role, require_role
+from packages.database.models.organization import Organization
 from packages.erp.services.accounting_service import AccountingService
 from packages.erp.repositories.accounting_repo import JournalImbalanceError
 from packages.database.models.erp.accounting import AccountType, EntryStatus
 from packages.schemas.erp import (
     AccountCreate, AccountResponse,
     JournalEntryCreate, JournalEntryResponse,
+    BalanceSheet, CloseBooksRequest, IncomeStatement, ReverseEntryRequest, TrialBalance,
 )
+from packages.agents.approval_service import direct_approval_limit
+from packages.database.models import AuditEvent, AuditEventType
+from packages.erp import ledger
+
+Manager = Annotated[UserTokenPayload, Depends(require_min_role("manager"))]
+Admin = Annotated[UserTokenPayload, Depends(require_min_role("admin"))]
 
 router = APIRouter(prefix="/accounting", tags=["Accounting"])
 
@@ -77,11 +88,73 @@ async def post_journal_entry(
 ):
     service = AccountingService(db)
     try:
-        return await service.post_journal_entry(entry_id)
+        return await service.post_journal_entry(
+            entry_id, current_user.user_id, await direct_approval_limit(db, current_user.org_id)
+        )
     except JournalImbalanceError as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
+@router.post("/journal-entries/{entry_id}/reverse", response_model=JournalEntryResponse, status_code=201)
+async def reverse_journal_entry(entry_id: UUID, body: ReverseEntryRequest, current_user: Manager, db: TenantDB):
+    """Cancel a posted entry with an opposite one. Posted entries are never changed."""
+    try:
+        entry = await ledger.reverse(db, current_user.org_id, entry_id, body.entry_date, current_user.user_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    await db.commit()
+    return entry
+
+
+@router.post("/close")
+async def close_books(body: CloseBooksRequest, current_user: Admin, db: TenantDB):
+    """Lock the books up to a day, so that nothing can be posted there any more. Only an owner can reopen them."""
+    current = (
+        await db.execute(select(Organization.books_closed_through).where(Organization.id == current_user.org_id))
+    ).scalar_one()
+    if current is not None and (body.through is None or body.through < current) and current_user.role != "owner":
+        raise HTTPException(status_code=403, detail="Only an owner can reopen a closed period.")
+    through = await ledger.close_books(db, current_user.org_id, body.through)
+    db.add(
+        AuditEvent(
+            organization_id=current_user.org_id,
+            user_id=current_user.user_id,
+            user_email=current_user.email,
+            user_role=current_user.role,
+            event_type=AuditEventType.CONFIGURATION_CHANGE,
+            event_name="Accounting period changed",
+            description=f"Books closed through {through}" if through else "All accounting periods opened",
+            result="success",
+        )
+    )
+    await db.commit()
+    return {"books_closed_through": through}
+
+
+@router.get("/trial-balance", response_model=List[TrialBalance])
+async def trial_balance(current_user: CurrentUser, db: TenantDB, as_of: Optional[date] = None):
+    """Balance of every account, one table per currency."""
+    return await ledger.trial_balance(db, current_user.org_id, as_of or date.today())
+
+
+@router.get("/income-statement", response_model=List[IncomeStatement])
+async def income_statement(
+    current_user: CurrentUser,
+    db: TenantDB,
+    start: Optional[date] = Query(None, description="Default: first day of this year"),
+    end: Optional[date] = None,
+):
+    """Revenue, expenses and net income, one table per currency."""
+    end = end or date.today()
+    return await ledger.income_statement(db, current_user.org_id, start or end.replace(month=1, day=1), end)
+
+
+@router.get("/balance-sheet", response_model=List[BalanceSheet])
+async def balance_sheet(current_user: CurrentUser, db: TenantDB, as_of: Optional[date] = None):
+    """Assets, liabilities and equity, one table per currency."""
+    return await ledger.balance_sheet(db, current_user.org_id, as_of or date.today())
 
 
 @router.get("/journal-entries", response_model=List[JournalEntryResponse])

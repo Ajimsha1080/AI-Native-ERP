@@ -15,6 +15,7 @@ from unittest.mock import patch, MagicMock
 from fastapi import HTTPException
 from httpx import AsyncClient, ASGITransport
 
+from packages.database.tenant_context import set_tenant_context
 from packages.config.settings import settings
 from packages.rag.embedding_service import EmbeddingService, EmbeddingServiceError
 from packages.rag.vector_store import PGVectorStore
@@ -98,6 +99,7 @@ async def test_document_indexing_failure_marks_document_failed():
     kb_id = uuid.uuid4()
 
     async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, org_id)
         org = Organization(id=org_id, name="RAG Test Tenant", slug=f"rag-test-{org_id}")
         session.add(org)
         await session.commit()
@@ -153,6 +155,7 @@ async def test_chunks_persist_model_and_dimension():
     dummy_vector = [0.001] * settings.embedding_dimension
 
     async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, org_id)
         org = Organization(id=org_id, name="Chunk Test Tenant", slug=f"chunk-test-{org_id}")
         kb = KnowledgeBase(id=kb_id, organization_id=org_id, name="Chunk KB", slug=f"chunk-kb-{kb_id}", status="active")
         doc = Document(

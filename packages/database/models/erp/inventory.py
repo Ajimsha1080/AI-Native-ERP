@@ -56,6 +56,7 @@ class Product(SoftDeleteMixin, Base):
     # Financials — stored as NUMERIC(15,4) to avoid floating-point rounding
     unit_price = Column(Numeric(15, 4), nullable=False, default=0)
     cost_price = Column(Numeric(15, 4), nullable=False, default=0)
+    currency = Column(String(3), nullable=False, default="USD", server_default="USD")
 
     is_active = Column(Integer, nullable=False, default=1)  # 1=active, 0=discontinued
 

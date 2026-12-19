@@ -13,20 +13,23 @@ Role hierarchy (highest to lowest):
 accessible to manager, admin, or owner — i.e., NOT viewer.
 """
 
-from typing import Annotated, List, Optional
+from typing import Annotated, FrozenSet, Optional, Tuple
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError
+from jwt import PyJWTError as JWTError
 from pydantic import BaseModel
+from sqlalchemy import select
 
 from packages.auth.tokens import decode_token, TokenPayload
 
 # Role ordering for hierarchy checks (index = rank, higher = more privileged)
 ROLE_HIERARCHY = ["viewer", "manager", "admin", "owner"]
 
-_bearer = HTTPBearer(auto_error=True)
+INACTIVE_ORG_STATUSES = {"suspended", "archived"}
+
+_bearer = HTTPBearer(auto_error=False)
 _optional_bearer = HTTPBearer(auto_error=False)
 
 
@@ -40,6 +43,14 @@ class UserTokenPayload(BaseModel):
     org_id: UUID
     role: str
     email: str = ""
+    department: str = ""
+
+    @property
+    def readable_departments(self) -> FrozenSet[str]:
+        """Departments whose knowledge documents this member may read."""
+        from packages.rag.access import readable_departments
+
+        return readable_departments(self.role, self.department)
 
     @property
     def id(self) -> UUID:
@@ -51,7 +62,8 @@ class UserTokenPayload(BaseModel):
 
 
 async def get_current_user(
-    credentials: Annotated[HTTPAuthorizationCredentials, Depends(_bearer)],
+    request: Request,
+    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(_bearer)] = None,
 ) -> UserTokenPayload:
     """
     FastAPI dependency: decode Bearer JWT and return user identity.
@@ -75,8 +87,11 @@ async def get_current_user(
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    token = credentials.credentials if credentials else request.cookies.get("access_token")
+    if not token:
+        raise credentials_exception
     try:
-        payload: TokenPayload = decode_token(credentials.credentials)
+        payload: TokenPayload = decode_token(token)
     except JWTError:
         raise credentials_exception
 
@@ -88,8 +103,8 @@ async def get_current_user(
 
     from packages.auth.tokens import TokenBlacklist
     is_revoked = await TokenBlacklist.is_blacklisted_async(payload.jti)
-    if not is_revoked and credentials.credentials:
-        is_revoked = await TokenBlacklist.is_blacklisted_async(credentials.credentials)
+    if not is_revoked and token:
+        is_revoked = await TokenBlacklist.is_blacklisted_async(token)
     if is_revoked:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -97,43 +112,57 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user_uuid = UUID(payload.sub)
-    org_uuid = UUID(payload.org_id)
-    resolved_role = payload.role or "viewer"
-
-    # Short-TTL check: verify active status and organization membership
     try:
-        from packages.database.core import AsyncSessionLocal
-        from packages.database.models import User
-        from sqlalchemy import select
-        async with AsyncSessionLocal() as session:
-            stmt = select(User.is_active, User.organization_id).where(User.id == user_uuid)
-            user_row = (await session.execute(stmt)).first()
-            if user_row is not None:
-                is_active, user_org = user_row
-                if not is_active:
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="User account is deactivated.",
-                        headers={"WWW-Authenticate": "Bearer"},
-                    )
-                if user_org != org_uuid:
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="User is no longer a member of this organization.",
-                        headers={"WWW-Authenticate": "Bearer"},
-                    )
-    except HTTPException:
-        raise
-    except Exception:
-        pass
+        user_uuid = UUID(payload.sub)
+        org_uuid = UUID(payload.org_id)
+    except ValueError:
+        raise credentials_exception
 
-    return UserTokenPayload(
-        user_id=user_uuid,
-        org_id=org_uuid,
-        role=resolved_role,
-        email=payload.email or "",
-    )
+    # The database decides who the caller is now. A token is only a claim made up to
+    # access_token_expire_minutes ago, so a deactivated, removed or demoted user must
+    # not keep the access that was written into it. Database errors propagate (fail closed).
+    role, email, department = await _load_active_member(user_uuid, org_uuid)
+
+    return UserTokenPayload(user_id=user_uuid, org_id=org_uuid, role=role, email=email, department=department)
+
+
+async def _load_active_member(user_id: UUID, org_id: UUID) -> Tuple[str, str, str]:
+    """Return (role, email, department) for an active member of an active organization, or raise 401."""
+    from packages.database.core import AsyncSessionLocal
+    from packages.database.models import Organization, User
+    from packages.database.models.user import OrganizationMember
+    from packages.database.tenant_context import set_tenant_context
+
+    def unauthorized(detail: str) -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=detail,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, org_id)
+        row = (
+            await session.execute(
+                select(User.is_active, User.email, User.department, OrganizationMember.role, Organization.status)
+                .join(
+                    OrganizationMember,
+                    (OrganizationMember.user_id == User.id)
+                    & (OrganizationMember.organization_id == org_id),
+                )
+                .join(Organization, Organization.id == org_id)
+                .where(User.id == user_id, User.organization_id == org_id)
+            )
+        ).first()
+
+    if row is None:
+        raise unauthorized("User is no longer a member of this organization.")
+    is_active, email, department, role, org_status = row
+    if not is_active:
+        raise unauthorized("User account is deactivated.")
+    if str(getattr(org_status, "value", org_status) or "active").lower() in INACTIVE_ORG_STATUSES:
+        raise unauthorized("This organization is suspended.")
+    return role, email, department or ""
 
 
 def require_role(*allowed_roles: str):
@@ -210,24 +239,11 @@ async def get_optional_current_user(
     if not credentials or not credentials.credentials:
         return None
     try:
-        payload: TokenPayload = decode_token(credentials.credentials)
-    except JWTError:
-        return None
-
-    if payload.token_type != "access" or not payload.sub or not payload.org_id:
-        return None
-
-    from packages.auth.tokens import TokenBlacklist
-    if (payload.jti and TokenBlacklist.is_blacklisted(payload.jti)) or TokenBlacklist.is_blacklisted(credentials.credentials):
-        return None
-
-    return UserTokenPayload(
-        user_id=UUID(payload.sub),
-        org_id=UUID(payload.org_id),
-        role=payload.role or "viewer",
-        email=payload.email or "",
-    )
+        return await get_current_user(credentials)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            return None
+        raise
 
 
 OptionalCurrentUser = Annotated[Optional[UserTokenPayload], Depends(get_optional_current_user)]
-

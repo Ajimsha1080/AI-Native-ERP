@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
-import { apiClient } from "@/lib/api-client";
+import { apiClient, getCsrfToken } from "@/lib/api-client";
 
 interface AmbientVoiceStudioProps {
   isOpen: boolean;
@@ -44,36 +44,58 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
     setVoiceState("idle");
   };
 
-  const playAiVoice = (text: string) => {
+  const playAiVoice = async (text: string) => {
     setVoiceState("speaking");
     const clean = text.replace(/\[\^[0-9]+\]/g, "").slice(0, 450);
-    const audioUrl = `/api/v1/tts/speak?text=${encodeURIComponent(clean)}&voice=${encodeURIComponent(selectedVoice)}`;
-    
+
     if (audioRef.current) {
       audioRef.current.pause();
     }
 
-    const audio = new Audio(audioUrl);
-    audioRef.current = audio;
-
-    audio.onended = () => {
-      setVoiceState("idle");
-      setTranscript("");
-      setInterimTranscript("");
-      if (isHandsFree) {
-        setTimeout(() => {
-          startListening();
-        }, 600);
+    try {
+      const csrf = getCsrfToken();
+      const res = await fetch("/api/v1/tts/speak", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+        },
+        body: JSON.stringify({ text: clean, voice: selectedVoice }),
+      });
+      if (!res.ok) {
+        setVoiceState("idle");
+        return;
       }
-    };
+      const blob = await res.blob();
+      const audioUrl = URL.createObjectURL(blob);
+      const audio = new Audio(audioUrl);
+      audioRef.current = audio;
 
-    audio.onerror = () => {
-      setVoiceState("idle");
-    };
+      audio.onended = () => {
+        URL.revokeObjectURL(audioUrl);
+        setVoiceState("idle");
+        setTranscript("");
+        setInterimTranscript("");
+        if (isHandsFree) {
+          setTimeout(() => {
+            startListening();
+          }, 600);
+        }
+      };
 
-    audio.play().catch(() => {
+      audio.onerror = () => {
+        URL.revokeObjectURL(audioUrl);
+        setVoiceState("idle");
+      };
+
+      audio.play().catch(() => {
+        URL.revokeObjectURL(audioUrl);
+        setVoiceState("idle");
+      });
+    } catch {
       setVoiceState("idle");
-    });
+    }
   };
 
   const executeVoiceQuery = async (queryText: string) => {

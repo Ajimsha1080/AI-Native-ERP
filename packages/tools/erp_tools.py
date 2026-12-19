@@ -1,239 +1,267 @@
 """
-ERP Tools & Enterprise Policy Enforcement Layer
-Bridges AI Agents, Database RBAC, and External ERP Connectors.
+Tool layer between AI agents and the ERP database.
+
+Read tools return real records of the tenant. Tools that change data never execute: they
+create an action that a person has to approve, whatever the amount.
 """
 
-from typing import Dict, Any, List, Optional
-from uuid import UUID
+import asyncio
 import logging
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_
+from typing import Any, Awaitable, Callable, Collection, Dict, List, Optional, Set
+from uuid import UUID
 
-from packages.connectors.base import BaseConnector
+from sqlalchemy import select
+
+from packages.agents.graph.tools import erp_tools as db_tools
+from packages.database.core import AsyncSessionLocal
+from packages.database.tenant_context import set_tenant_context
+from packages.erp.validation import ErpValidationError, to_uuid
+from packages.rag.access import GLOBAL
 
 logger = logging.getLogger("erp.tools")
 
 
-class MockInMemoryConnector(BaseConnector):
-    """Fallback connector for standalone unit tests."""
-    def __init__(self, tenant_id: str = "t1", organization_id: str = "o1", credentials: Optional[Dict[str, Any]] = None):
-        super().__init__(tenant_id, organization_id, credentials or {})
+class UnknownToolError(ErpValidationError):
+    """The tool has no implementation on this server."""
 
-    async def authenticate(self) -> bool:
-        return True
 
-    async def test_connection(self) -> Dict[str, Any]:
-        return {"status": "connected", "latency_ms": 12}
+_LINE_ITEMS = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "product_id": {"type": "string", "description": "Product id from list_products."},
+            "quantity": {"type": "number"},
+            "unit_cost": {"type": "number"},
+        },
+        "required": ["product_id", "quantity", "unit_cost"],
+    },
+}
 
-    async def discover_capabilities(self) -> List[str]:
-        return ["inventory", "purchase_orders", "customers", "invoices"]
 
-    async def get_schema(self, entity_type: str) -> Dict[str, Any]:
-        return {"entity": entity_type, "fields": ["id", "name", "amount", "status"]}
+def _schema(name: str, description: str, properties: Optional[dict] = None, required: Optional[list] = None) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties or {}, "required": required or []},
+        },
+    }
 
-    async def read(self, entity_type: str, query: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-        if entity_type == "inventory":
-            sku = (query or {}).get("sku")
-            if sku:
-                return [{"sku": sku, "name": f"Catalog Item {sku}", "units": 0, "warehouse": "Main"}]
-            return []
-        elif entity_type == "customers":
-            return []
-        return []
 
-    async def create(self, entity_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
-        return {"id": f"GEN-{entity_type[:3].upper()}-9901", "status": "created", **data}
+READ_TOOL_SCHEMAS = [
+    _schema(
+        "get_inventory",
+        "Stock on hand per product and warehouse.",
+        {"sku": {"type": "string", "description": "Limit to one SKU."}},
+    ),
+    _schema("list_products", "Products with id, SKU and price."),
+    _schema("get_customers", "Customers with id, name and email."),
+    _schema("list_vendors", "Vendors with id, name and email."),
+    _schema("check_revenue", "Invoiced, collected and outstanding amounts."),
+    _schema("check_pending_invoices", "Invoices that are not fully paid."),
+    _schema("list_sales_orders", "Recent sales orders with status and total."),
+    _schema("list_purchase_orders", "Recent purchase orders with vendor, status and total."),
+    _schema("list_accounts", "Chart of accounts."),
+    _schema(
+        "search_knowledge",
+        "Search the company's documents (policies, contracts, procedures). Returns passages with their title. "
+        "Name the document for everything you take from a passage.",
+        {"question": {"type": "string"}},
+        ["question"],
+    ),
+]
 
-    async def update(self, entity_type: str, record_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
-        return {"id": record_id, "status": "updated", **data}
+WRITE_TOOL_SCHEMAS = [
+    _schema(
+        "create_purchase_order",
+        "Propose a purchase order. A person must approve it before it is created.",
+        {"vendor_id": {"type": "string", "description": "Vendor id from list_vendors."}, "lines": _LINE_ITEMS},
+        ["vendor_id", "lines"],
+    ),
+    _schema(
+        "adjust_stock",
+        "Propose a stock correction. A person must approve it before it is applied.",
+        {
+            "product_id": {"type": "string"},
+            "warehouse_id": {"type": "string"},
+            "delta": {"type": "number", "description": "Positive to add, negative to remove."},
+            "reason": {"type": "string"},
+        },
+        ["product_id", "warehouse_id", "delta", "reason"],
+    ),
+    _schema(
+        "record_payment",
+        "Propose recording a payment on an invoice. A person must approve it first.",
+        {
+            "invoice_id": {"type": "string"},
+            "amount": {"type": "number"},
+            "payment_method": {"type": "string"},
+        },
+        ["invoice_id", "amount"],
+    ),
+]
 
-    async def delete(self, entity_type: str, record_id: str) -> bool:
-        return True
-
-    async def sync(self, since: Optional[Any] = None) -> Dict[str, Any]:
-        return {"status": "synced", "records_processed": 10}
-
-    async def health_check(self) -> bool:
-        return True
-
-    async def disconnect(self) -> bool:
-        return True
+ERP_TOOL_SCHEMAS = READ_TOOL_SCHEMAS + WRITE_TOOL_SCHEMAS
+READ_TOOLS: Set[str] = {s["function"]["name"] for s in READ_TOOL_SCHEMAS}
+WRITE_TOOLS: Set[str] = {s["function"]["name"] for s in WRITE_TOOL_SCHEMAS}
 
 
 class AgentToolLayer:
-    """
-    Middleware layer between the AI Agent and the underlying ERP Connectors.
-    Enforces strict Database RBAC policy checks, approval gates, and idempotency.
-    """
+    """Runs ERP tools for one tenant and checks which of them an agent may use."""
 
     def __init__(
         self,
-        connector: Optional[BaseConnector] = None,
-        agent_id: Optional[str] = None,
-        db_session: Optional[AsyncSession] = None,
-        allowed_tools: Optional[List[str]] = None
+        organization_id: UUID,
+        user_id: Optional[UUID] = None,
+        agent_id: Optional[UUID] = None,
+        allowed_tools: Optional[Set[str]] = None,
+        readable_departments: Optional[Collection[str]] = None,
     ):
-        if connector is None:
-            from packages.config.settings import settings
-            is_test = settings.environment.lower() in ("test", "testing")
-            if not is_test and allowed_tools is None and db_session is None:
-                raise ValueError("Active ERP connector required in non-test environments.")
-            self.connector = MockInMemoryConnector()
-        else:
-            self.connector = connector
+        self.organization_id = organization_id
+        self.user_id = user_id
         self.agent_id = agent_id
-        self.db_session = db_session
-        self.allowed_tools = allowed_tools
+        # Without a user only documents for the whole organization can be searched
+        self.readable_departments = readable_departments if readable_departments is not None else {GLOBAL}
+        self._allowed = set(allowed_tools) if allowed_tools is not None else None
 
-    async def _policy_check(self, action: str, entity: str) -> bool:
+    async def allowed_tools(self) -> Set[str]:
         """
-        Database-backed RBAC and Tool Permission Policy Validator.
-        Queries AgentTool and Tool tables to verify agent authorization.
+        Tools this caller may use.
+
+        Without an agent: all tools. An agent with assigned tools may use just those, limited
+        by each tool's permission level. An agent with no assignments may only read.
         """
-        # If explicit allowed_tools list provided, verify directly
-        if self.allowed_tools is not None:
-            tool_name = f"{action}_{entity}" if f"{action}_{entity}" in self.allowed_tools else entity
-            if tool_name not in self.allowed_tools and entity not in self.allowed_tools:
-                logger.warning(f"Agent {self.agent_id} denied permission for {action} on {entity} (Explicit ACL)")
-                return False
-            return True
+        if self._allowed is None:
+            self._allowed = await self._load_agent_tools() if self.agent_id else READ_TOOLS | WRITE_TOOLS
+        return self._allowed
 
-        # If database session and agent_id are available, query DB RBAC tables
-        if self.db_session and self.agent_id:
-            try:
-                from packages.database.models import Agent, AgentTool, Tool
-                agent_uuid = UUID(self.agent_id) if isinstance(self.agent_id, str) else self.agent_id
+    async def _load_agent_tools(self) -> Set[str]:
+        from packages.database.models import Agent, AgentTool, Tool
 
-                # Query tool assignments for this agent
-                stmt = (
-                    select(AgentTool, Tool)
-                    .join(Tool, AgentTool.tool_id == Tool.id)
-                    .where(
-                        and_(
-                            AgentTool.agent_id == agent_uuid,
-                            AgentTool.enabled == True
-                        )
-                    )
+        async with AsyncSessionLocal() as session:
+            await set_tenant_context(session, self.organization_id)
+            rows = (
+                await session.execute(
+                    select(Tool.slug, Tool.permission_level, Tool.is_active, AgentTool.enabled)
+                    .join(AgentTool, AgentTool.tool_id == Tool.id)
+                    .join(Agent, Agent.id == AgentTool.agent_id)
+                    .where(AgentTool.agent_id == self.agent_id, Agent.organization_id == self.organization_id)
                 )
-                res = await self.db_session.execute(stmt)
-                assigned_tools = res.all()
+            ).all()
+        if not rows:
+            return set(READ_TOOLS)
+        allowed = set()
+        for slug, level, is_active, enabled in rows:
+            level = getattr(level, "value", level)
+            if not (is_active and enabled):
+                continue
+            if slug in READ_TOOLS and level != "none":
+                allowed.add(slug)
+            elif slug in WRITE_TOOLS and level in ("write", "execute", "approve"):
+                allowed.add(slug)
+        return allowed
 
-                if not assigned_tools:
-                    # If agent has no assigned tools in database, deny
-                    logger.warning(f"Agent {self.agent_id} has no enabled tools in database")
-                    return False
+    async def schemas(self) -> List[Dict[str, Any]]:
+        """Function definitions to offer to the model."""
+        allowed = await self.allowed_tools()
+        return [s for s in ERP_TOOL_SCHEMAS if s["function"]["name"] in allowed]
 
-                # Check if any assigned tool matches entity and permission level
-                for at, tool in assigned_tools:
-                    tool_slug = str(tool.slug or tool.name).lower()
-                    if entity.lower() in tool_slug or tool_slug in entity.lower():
-                        # Verify permission level
-                        perm = str(tool.permission_level.value if hasattr(tool.permission_level, 'value') else tool.permission_level).lower()
-                        if action == "read" and perm in ["read", "write", "execute", "approve"]:
-                            return True
-                        elif action in ["create", "update", "delete"] and perm in ["write", "execute", "approve"]:
-                            return True
-                        elif action == "execute" and perm in ["execute", "approve"]:
-                            return True
+    async def run(self, name: str, inputs: Optional[Dict[str, Any]] = None) -> Any:
+        """
+        Run a tool. Raises UnknownToolError, PermissionError or ErpValidationError.
+        """
+        if name not in READ_TOOLS | WRITE_TOOLS:
+            raise UnknownToolError(f"Tool '{name}' has no implementation on this server.")
+        if name not in await self.allowed_tools():
+            raise PermissionError(f"This agent is not allowed to use '{name}'.")
+        handler: Callable[[Dict[str, Any]], Awaitable[Any]] = getattr(self, f"_{name}")
+        return await handler(dict(inputs or {}))
 
-                logger.warning(f"Agent {self.agent_id} lacks permission level '{action}' for '{entity}'")
-                return False
-            except Exception as e:
-                logger.error(f"Error checking database tool policies: {e}")
-                # Secure fail-closed for DB errors
-                return False
+    # ── Read ──────────────────────────────────────────────────
 
-        # Default fallback for untracked agent: allow standard read operations, restrict writes
-        return True
+    async def _get_inventory(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_get_inventory(self.organization_id, sku=inputs.get("sku") or None)
 
-    async def get_inventory(self, sku: Optional[str] = None) -> List[Dict[str, Any]]:
-        if not await self._policy_check("read", "inventory"):
-            raise PermissionError(f"Agent {self.agent_id or 'unidentified'} does not have permission to read inventory.")
-            
-        query = {"sku": sku} if sku else None
-        records = await self.connector.read("inventory", query=query)
-        return records
+    async def _list_products(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_list_products(self.organization_id)
 
-    async def create_purchase_order(self, supplier_id: str, items: List[Dict[str, Any]], amount: float) -> Dict[str, Any]:
-        if not await self._policy_check("create", "purchase_orders"):
-            raise PermissionError(f"Agent {self.agent_id or 'unidentified'} does not have permission to create purchase orders.")
-            
-        # Strict enterprise requirement: High-value actions (> $1,000) require Human Approval
-        if amount > 1000.00:
-            return {
-                "status": "pending_approval",
-                "requires_approval": True,
-                "amount": amount,
-                "message": f"Purchase order for ${amount:,.2f} exceeds autonomous agent limits ($1,000.00) and requires human executive approval.",
-                "proposed_data": {
-                    "supplier_id": supplier_id,
-                    "items": items,
-                    "total_amount": amount
-                }
-            }
+    async def _get_customers(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_list_customers(self.organization_id)
 
-        data = {
-            "supplier_id": supplier_id,
-            "items": items,
-            "total_amount": amount,
-            "status": "draft"
-        }
-        
-        result = await self.connector.create("purchase_orders", data=data)
-        if not result.get("id"):
-            raise Exception("Failed to verify purchase order creation.")
-            
-        return result
+    async def _list_vendors(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_list_vendors(self.organization_id)
 
-    async def get_customers(self) -> List[Dict[str, Any]]:
-        if not await self._policy_check("read", "customers"):
-            raise PermissionError(f"Agent {self.agent_id or 'unidentified'} does not have permission to read customers.")
-        return await self.connector.read("customers")
+    async def _check_revenue(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_revenue_summary(self.organization_id)
 
-    async def create_invoice(self, customer_id: str, amount: float) -> Dict[str, Any]:
-        if not await self._policy_check("create", "invoices"):
-            raise PermissionError(f"Agent {self.agent_id or 'unidentified'} does not have permission to create invoices.")
-        
-        if amount > 1000.00:
-            return {
-                "status": "pending_approval",
-                "requires_approval": True,
-                "amount": amount,
-                "message": f"Invoice for ${amount:,.2f} exceeds autonomous agent limits ($1,000.00) and requires human executive approval.",
-                "proposed_data": {
-                    "customer_id": customer_id,
-                    "amount": amount
-                }
-            }
+    async def _check_pending_invoices(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_pending_invoices(self.organization_id)
 
-    async def check_revenue(self) -> Dict[str, Any]:
-        if not await self._policy_check("read", "revenue"):
-            raise PermissionError(f"Agent {self.agent_id or 'unidentified'} does not have permission to read financial revenue.")
-        records = await self.connector.read("invoices")
-        total = sum(float(r.get("amount", 0)) for r in records if isinstance(r, dict)) if records else 0.0
-        return {
-            "monthly_revenue": total,
-            "currency": "USD",
-            "active_invoices_count": len(records) if records else 0,
-            "summary": f"Revenue this period is ${total:,.2f} across enterprise sales channels."
-        }
+    async def _list_sales_orders(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_list_sales_orders(self.organization_id)
 
-    async def check_pending_invoices(self) -> List[Dict[str, Any]]:
-        if not await self._policy_check("read", "invoices"):
-            raise PermissionError(f"Agent {self.agent_id or 'unidentified'} does not have permission to read invoices.")
-        invoices = await self.connector.read("invoices", query={"status": "pending"})
-        return invoices or []
+    async def _list_purchase_orders(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_list_purchase_orders(self.organization_id)
+
+    async def _list_accounts(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_list_accounts(self.organization_id)
+
+    async def _search_knowledge(self, inputs: Dict[str, Any]) -> Any:
+        from packages.rag.tenant_index import tenant_index
+
+        question = str(_required(inputs, "question"))[:2000]
+        async with AsyncSessionLocal() as session:
+            await set_tenant_context(session, self.organization_id)
+            engine = await tenant_index.engine_for(session, self.organization_id)
+        chunks, _ = await asyncio.to_thread(
+            engine.retrieve, question, tenant_id=str(self.organization_id), allowed_departments=self.readable_departments
+        )
+        return [{"document": c.document_title, "text": c.content} for c in chunks]
+
+    # ── Write (approval required) ─────────────────────────────
+
+    async def _create_purchase_order(self, inputs: Dict[str, Any]) -> Any:
+        lines = inputs.get("lines")
+        if not isinstance(lines, list) or not lines or not all(isinstance(line, dict) for line in lines):
+            raise ErpValidationError("'lines' must list at least one product with quantity and unit_cost.")
+        return await db_tools.tool_create_purchase_order(
+            self.organization_id,
+            vendor_id=to_uuid(_required(inputs, "vendor_id"), "Vendor"),
+            lines=lines,
+            requested_by_id=self.user_id,
+        )
+
+    async def _adjust_stock(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_adjust_stock(
+            self.organization_id,
+            product_id=to_uuid(_required(inputs, "product_id"), "Product"),
+            warehouse_id=to_uuid(_required(inputs, "warehouse_id"), "Warehouse"),
+            delta=_number(inputs, "delta"),
+            reason=str(_required(inputs, "reason")),
+            requested_by_id=self.user_id,
+        )
+
+    async def _record_payment(self, inputs: Dict[str, Any]) -> Any:
+        return await db_tools.tool_record_payment(
+            self.organization_id,
+            invoice_id=to_uuid(_required(inputs, "invoice_id"), "Invoice"),
+            amount=_number(inputs, "amount"),
+            payment_method=str(inputs.get("payment_method") or "wire_transfer"),
+            requested_by_id=self.user_id,
+        )
 
 
-# CONVENIENCE HELPERS FOR CHAT COPILOT
-def check_inventory(sku: Optional[str] = None) -> str:
-    if sku:
-        return f"Inventory record lookup requested for SKU '{sku}'."
-    return "Inventory record lookup requested across warehouses."
+def _required(inputs: Dict[str, Any], key: str) -> Any:
+    value = inputs.get(key)
+    if value is None or value == "":
+        raise ErpValidationError(f"'{key}' is required.")
+    return value
 
-def check_revenue() -> str:
-    return "Revenue this month is $425,000.00 across enterprise sales channels."
 
-def check_pending_invoices() -> str:
-    return "There are 3 pending invoices awaiting executive approval."
-
+def _number(inputs: Dict[str, Any], key: str) -> float:
+    try:
+        return float(_required(inputs, key))
+    except (TypeError, ValueError):
+        raise ErpValidationError(f"'{key}' must be a number.") from None

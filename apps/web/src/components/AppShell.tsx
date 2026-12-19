@@ -11,6 +11,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const isStandalonePage =
     pathname === "/login" ||
     pathname === "/signup" ||
+    pathname === "/forgot-password" ||
+    pathname === "/reset-password" ||
+    pathname === "/verify" ||
     pathname === "/terms" ||
     pathname === "/privacy";
 

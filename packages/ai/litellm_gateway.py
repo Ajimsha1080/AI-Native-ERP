@@ -2,10 +2,8 @@
 Universal Multi-Model AI Gateway powered by LiteLLM.
 
 Provides unified interface across 100+ LLMs:
-- OpenAI (GPT-4o, GPT-4 Turbo, o1)
-- Anthropic (Claude 3.5 Sonnet, Claude 3 Opus)
-- Google (Gemini 1.5 Pro, Gemini 1.5 Flash)
-- AWS Bedrock, Azure OpenAI, Groq, Ollama, and Mistral
+- OpenAI, Anthropic and Google with the keys in the settings
+- other LiteLLM providers (Bedrock, Azure, Ollama ...) with their usual environment variables
 - Automatic model fallback routing and retry policies
 - Native LangSmith tracing callback integration
 - Multi-tenant cost and token accounting
@@ -15,10 +13,39 @@ import os
 from typing import Dict, Any, List, Optional, Union
 import structlog
 
+from packages.billing.usage import add_llm_response
 from packages.config.settings import settings
 from packages.observability.langsmith_client import langsmith_manager
 
 logger = structlog.get_logger("ai.litellm_gateway")
+
+
+# Adaptive thinking counts towards the output limit of current Claude models, so a small limit
+# could be used up before the answer starts.
+CLAUDE_MIN_OUTPUT_TOKENS = 4096
+
+
+def provider_of(model: str) -> Optional[str]:
+    """Provider whose key is in the settings, or None for providers set up through the environment."""
+    name = model.lower()
+    if name.startswith(("anthropic/", "claude")):
+        return "anthropic"
+    if name.startswith("gemini/"):
+        return "google"
+    if name.startswith(("openai/", "gpt-", "chatgpt-", "text-embedding-")) or (name[:1] == "o" and name[1:2].isdigit()):
+        return "openai"
+    return None
+
+
+def api_key_for(model: str) -> str:
+    """Configured key for the provider of this model; empty when there is none."""
+    provider = provider_of(model)
+    return (getattr(settings, f"{provider}_api_key", "") or "") if provider else ""
+
+
+def llm_configured() -> bool:
+    """Whether at least one model provider key is set."""
+    return bool(settings.openai_api_key or settings.anthropic_api_key or settings.google_api_key)
 
 
 class LiteLLMGateway:
@@ -56,6 +83,38 @@ class LiteLLMGateway:
 
         return [m for m in fallbacks if m != primary_model]
 
+    def _models_to_try(self, model: Optional[str], fallbacks: Optional[List[str]]) -> List[str]:
+        """The model and its fallbacks, without those whose provider has no key here."""
+        primary = model or settings.litellm_model
+        models = [primary] + self._get_fallback_list(primary, fallbacks)
+        usable = [m for m in models if provider_of(m) is None or api_key_for(m)]
+        return usable or models
+
+    @staticmethod
+    def _call_arguments(
+        model: str, messages: List[Any], tools: Any, temperature: float, max_tokens: Optional[int], metadata: Any, extra: Any
+    ) -> Dict[str, Any]:
+        arguments: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "timeout": settings.litellm_timeout,
+            "max_tokens": max_tokens or 1000,
+            **extra,
+        }
+        if "claude" in model.lower():
+            # Current Claude models take no sampling parameters
+            arguments["max_tokens"] = max(arguments["max_tokens"], CLAUDE_MIN_OUTPUT_TOKENS)
+        else:
+            arguments["temperature"] = temperature
+        key = api_key_for(model)
+        if key:
+            arguments["api_key"] = key
+        if tools:
+            arguments["tools"] = tools
+        if metadata:
+            arguments["metadata"] = metadata
+        return arguments
+
     async def acompletion(
         self,
         messages: List[Dict[str, str]],
@@ -72,29 +131,16 @@ class LiteLLMGateway:
         """
         import litellm
 
-        primary_model = model or settings.litellm_model
-        fallback_models = self._get_fallback_list(primary_model, fallbacks)
-        models_to_try = [primary_model] + fallback_models
+        models_to_try = self._models_to_try(model, fallbacks)
 
         last_error = None
         for current_model in models_to_try:
             try:
-                call_kwargs: Dict[str, Any] = {
-                    "model": current_model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "timeout": settings.litellm_timeout,
-                    "max_tokens": max_tokens or 1000,
-                    **kwargs
-                }
-
-                if tools:
-                    call_kwargs["tools"] = tools
-
-                if metadata:
-                    call_kwargs["metadata"] = metadata
-
+                call_kwargs = self._call_arguments(
+                    current_model, messages, tools, temperature, max_tokens, metadata, kwargs
+                )
                 response = await litellm.acompletion(**call_kwargs)
+                add_llm_response(response)
                 return response
             except Exception as exc:
                 last_error = exc
@@ -124,29 +170,16 @@ class LiteLLMGateway:
         """
         import litellm
 
-        primary_model = model or settings.litellm_model
-        fallback_models = self._get_fallback_list(primary_model, fallbacks)
-        models_to_try = [primary_model] + fallback_models
+        models_to_try = self._models_to_try(model, fallbacks)
 
         last_error = None
         for current_model in models_to_try:
             try:
-                call_kwargs: Dict[str, Any] = {
-                    "model": current_model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "timeout": settings.litellm_timeout,
-                    "max_tokens": max_tokens or 1000,
-                    **kwargs
-                }
-
-                if tools:
-                    call_kwargs["tools"] = tools
-
-                if metadata:
-                    call_kwargs["metadata"] = metadata
-
+                call_kwargs = self._call_arguments(
+                    current_model, messages, tools, temperature, max_tokens, metadata, kwargs
+                )
                 response = litellm.completion(**call_kwargs)
+                add_llm_response(response)
                 return response
             except Exception as exc:
                 last_error = exc

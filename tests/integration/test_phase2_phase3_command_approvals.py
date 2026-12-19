@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, Asyn
 from sqlalchemy import select
 
 from apps.api.main import app
-from tests.conftest import ASYNC_TEST_DB_URL
+from tests.conftest import member_token, ASYNC_TEST_DB_URL
 from packages.auth.tokens import create_access_token
 from packages.database.models import Organization, User, Action, ActionStatus, Approval
 from packages.database.models.erp.inventory import Product, Warehouse, StockLevel
@@ -40,7 +40,7 @@ async def test_command_endpoint_missing_llm_returns_503():
     """If no LLM provider is configured, POST /command and GET /command/stream return 503."""
     org_id = uuid4()
     user_id = uuid4()
-    token = create_access_token(user_id=user_id, org_id=org_id, role="admin")
+    token = await member_token(user_id=user_id, org_id=org_id, role="admin")
     headers = {"Authorization": f"Bearer {token}"}
 
     # Temporarily ensure no LLM keys are set
@@ -172,7 +172,7 @@ async def test_self_approval_blocked():
         )
         action_id = action.id
 
-    token = create_access_token(user_id=requester_id, org_id=org_id, role="manager", email=user.email)
+    token = await member_token(user_id=requester_id, org_id=org_id, role="manager", email=user.email)
     headers = {"Authorization": f"Bearer {token}"}
 
     transport = ASGITransport(app=app)
@@ -196,10 +196,15 @@ async def test_dual_approval_over_threshold_enforced():
     async with session_factory() as session:
         await set_tenant_context(session, org_id)
         org = Organization(id=org_id, name="Dual Approval Corp", slug=f"dual-{org_id.hex[:6]}")
-        u_req = User(id=requester_id, email="agent.initiator@dualcorp.io", organization_id=org_id, tenant_id=org_id, password_hash="argon2id$mock$hash1", first_name="Agent", last_name="Init", is_active=True)
-        u_m1 = User(id=manager_1, email="mgr1@dualcorp.io", organization_id=org_id, tenant_id=org_id, password_hash="argon2id$mock$hash2", first_name="Manager", last_name="One", is_active=True)
-        u_m2 = User(id=manager_2, email="mgr2@dualcorp.io", organization_id=org_id, tenant_id=org_id, password_hash="argon2id$mock$hash3", first_name="Manager", last_name="Two", is_active=True)
+        u_req = User(id=requester_id, email=f"agent.initiator@{org_id.hex}.example.com", organization_id=org_id, tenant_id=org_id, password_hash="argon2id$mock$hash1", first_name="Agent", last_name="Init", is_active=True)
+        u_m1 = User(id=manager_1, email=f"mgr1@{org_id.hex}.example.com", organization_id=org_id, tenant_id=org_id, password_hash="argon2id$mock$hash2", first_name="Manager", last_name="One", is_active=True)
+        u_m2 = User(id=manager_2, email=f"mgr2@{org_id.hex}.example.com", organization_id=org_id, tenant_id=org_id, password_hash="argon2id$mock$hash3", first_name="Manager", last_name="Two", is_active=True)
         session.add_all([org, u_req, u_m1, u_m2])
+        await session.commit()
+
+        vendor = Vendor(organization_id=org_id, name="Steel Supplier")
+        product = Product(organization_id=org_id, sku="STEEL-1", name="Steel beam", unit_price=200, cost_price=150)
+        session.add_all([vendor, product])
         await session.commit()
 
         # Propose high-value PO ($15,000.00)
@@ -208,16 +213,16 @@ async def test_dual_approval_over_threshold_enforced():
             organization_id=org_id,
             tool_name="create_purchase_order",
             inputs={
-                "vendor_id": str(uuid4()),
-                "lines": [{"product_id": str(uuid4()), "quantity": 100, "unit_cost": 150.0}],
+                "vendor_id": str(vendor.id),
+                "lines": [{"product_id": str(product.id), "quantity": 100, "unit_cost": 150.0}],
             },
             requested_by_id=requester_id,
             requester_email=u_req.email,
         )
         action_id = action.id
 
-    token_m1 = create_access_token(user_id=manager_1, org_id=org_id, role="manager", email=u_m1.email)
-    token_m2 = create_access_token(user_id=manager_2, org_id=org_id, role="manager", email=u_m2.email)
+    token_m1 = await member_token(user_id=manager_1, org_id=org_id, role="manager", email=u_m1.email)
+    token_m2 = await member_token(user_id=manager_2, org_id=org_id, role="manager", email=u_m2.email)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -285,7 +290,7 @@ async def test_cross_tenant_approvals_return_404():
         action_id = action.id
 
     # User from Org Beta tries to access/approve Org Alpha's action
-    token_b = create_access_token(user_id=mgr_b, org_id=org_b, role="manager", email="mgr@beta.io")
+    token_b = await member_token(user_id=mgr_b, org_id=org_b, role="manager", email=f"mgr@{org_b.hex}.example.com")
     headers = {"Authorization": f"Bearer {token_b}"}
 
     transport = ASGITransport(app=app)
@@ -307,8 +312,15 @@ async def test_under_threshold_single_approval_executes_idempotently():
     async with session_factory() as session:
         await set_tenant_context(session, org_id)
         org = Organization(id=org_id, name="Single Approver Org", slug=f"single-{org_id.hex[:6]}")
-        u_mgr = User(id=manager_id, email="mgr@singlecorp.io", organization_id=org_id, tenant_id=org_id, password_hash="argon2id$mock$hash4", first_name="Solo", last_name="Manager", is_active=True)
+        u_mgr = User(id=manager_id, email=f"mgr@{org_id.hex}.example.com", organization_id=org_id, tenant_id=org_id, password_hash="argon2id$mock$hash4", first_name="Solo", last_name="Manager", is_active=True)
         session.add_all([org, u_mgr])
+        await session.commit()
+
+        invoice = Invoice(
+            organization_id=org_id, invoice_number="INV-1", issue_date=date.today(), due_date=date.today(),
+            status=InvoiceStatus.SENT, total_amount=Decimal("999.00"),
+        )
+        session.add(invoice)
         await session.commit()
 
         # Propose $999.00 payment (under $1,000 threshold)
@@ -316,11 +328,11 @@ async def test_under_threshold_single_approval_executes_idempotently():
             session=session,
             organization_id=org_id,
             tool_name="record_payment",
-            inputs={"invoice_id": str(uuid4()), "amount": 999.0},
+            inputs={"invoice_id": str(invoice.id), "amount": 999.0},
         )
         action_id = action.id
 
-    token = create_access_token(user_id=manager_id, org_id=org_id, role="manager", email=u_mgr.email)
+    token = await member_token(user_id=manager_id, org_id=org_id, role="manager", email=u_mgr.email)
     headers = {"Authorization": f"Bearer {token}"}
 
     transport = ASGITransport(app=app)

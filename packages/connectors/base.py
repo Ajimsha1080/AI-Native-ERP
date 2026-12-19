@@ -2,6 +2,18 @@ from abc import ABC, abstractmethod
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 
+MAX_RETRY_DELAY_SECONDS = 30.0
+
+
+def retry_delay(response: Any, default: float) -> float:
+    """Seconds to wait before a retry: the provider's Retry-After in seconds, or the default."""
+    try:
+        delay = float(response.headers.get("Retry-After", default))
+    except ValueError:  # an HTTP date
+        delay = default
+    return min(max(delay, 0.0), MAX_RETRY_DELAY_SECONDS)
+
+
 class BaseConnector(ABC):
     """
     Abstract Base Class for all Enterprise Connectors.

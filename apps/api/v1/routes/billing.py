@@ -5,12 +5,14 @@ Billing REST API routes for Stripe Checkout, Customer Portal, idempotent webhook
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from packages.auth.dependencies import CurrentUser, require_role
 from packages.billing.plan_limits import PlanLimitEnforcer
 from packages.billing.stripe_client import StripeBillingClient
+from packages.billing.usage import tokens_used_today
 from packages.database.models.organization import Organization
+from packages.database.models.user import OrganizationMember
 from packages.database.tenant_context import TenantDB
 
 router = APIRouter(prefix="/billing", tags=["Billing & Quotas"])
@@ -18,12 +20,12 @@ router = APIRouter(prefix="/billing", tags=["Billing & Quotas"])
 
 class CheckoutRequest(BaseModel):
     plan: str  # "pro" or "enterprise"
-    success_url: Optional[str] = "http://localhost:3000/billing/success"
-    cancel_url: Optional[str] = "http://localhost:3000/billing/cancel"
+    success_url: Optional[str] = None
+    cancel_url: Optional[str] = None
 
 
 class PortalRequest(BaseModel):
-    return_url: Optional[str] = "http://localhost:3000/billing"
+    return_url: Optional[str] = None
 
 
 class SubscriptionResponse(BaseModel):
@@ -45,8 +47,8 @@ async def create_checkout_session(
     return await StripeBillingClient.create_checkout_session(
         organization_id=current_user.org_id,
         plan=body.plan,
-        success_url=body.success_url or "http://localhost:3000/billing/success",
-        cancel_url=body.cancel_url or "http://localhost:3000/billing/cancel",
+        success_url=body.success_url,
+        cancel_url=body.cancel_url,
     )
 
 
@@ -59,7 +61,7 @@ async def create_portal_session(
     """Creates a Stripe Billing Customer Portal session for the tenant."""
     return await StripeBillingClient.create_portal_session(
         organization_id=current_user.org_id,
-        return_url=body.return_url or "http://localhost:3000/billing",
+        return_url=body.return_url,
     )
 
 
@@ -106,10 +108,17 @@ async def get_plan_quotas(
 ):
     """Get current tenant's plan quotas, seat limits, and grace period status."""
     details = await PlanLimitEnforcer.get_org_plan_details(db, current_user.org_id)
+    seats_used = (
+        await db.execute(
+            select(func.count(OrganizationMember.id)).where(OrganizationMember.organization_id == current_user.org_id)
+        )
+    ).scalar_one()
     return {
         "organization_id": str(current_user.org_id),
         "plan": details["plan"],
         "limits": details["limits"],
+        "tokens_used_today": await tokens_used_today(db, current_user.org_id),
+        "seats_used": seats_used,
         "subscription_status": details["subscription_status"],
         "in_grace_period": details["in_grace_period"],
         "is_gated": details["is_gated"],

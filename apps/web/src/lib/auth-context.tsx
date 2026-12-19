@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { apiClient } from "./api-client";
+import { getCsrfToken } from "./api-client";
 
 export interface User {
   id?: string;
@@ -18,7 +18,7 @@ export function hasPermission(
   role?: string,
   allowedRoles: string[] = ["owner", "admin", "manager"]
 ): boolean {
-  if (!role) return true;
+  if (!role) return false;
   const current = role.toLowerCase();
   if (current === "owner" || current === "admin") return true;
   return allowedRoles.map((r) => r.toLowerCase()).includes(current);
@@ -30,12 +30,11 @@ export function isViewer(role?: string): boolean {
 
 interface AuthContextType {
   user: User | null;
-  token: string | null;
   isLoading: boolean;
-  login: (email: string, pass: string) => Promise<{ success: boolean; error?: string }>;
-  signup: (data: { email: string; password: string; organization_name: string; first_name?: string; last_name?: string }) => Promise<{ success: boolean; error?: string }>;
+  login: (email: string, pass: string, otp?: string) => Promise<{ success: boolean; error?: string; mfaRequired?: boolean }>;
+  signup: (data: { email: string; password: string; organization_name: string; first_name?: string; last_name?: string }) => Promise<{ success: boolean; error?: string; requiresLogin?: boolean }>;
   logout: () => Promise<void>;
-  refreshToken: () => Promise<string | null>;
+  refreshToken: () => Promise<boolean>;
   canPerform: (allowedRoles?: string[]) => boolean;
 }
 
@@ -43,29 +42,20 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
-  const [token, setTokenState] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const router = useRouter();
 
-  const setToken = (tok: string | null) => {
-    setTokenState(tok);
-    apiClient.setToken(tok);
-  };
-
   const checkAuth = async () => {
     try {
-      const res = await fetch("/api/auth/me");
+      const res = await fetch("/api/auth/me", { credentials: "include" });
       if (res.ok) {
         const data = await res.json();
         setUser(data.user);
-        setToken(data.token);
       } else {
         setUser(null);
-        setToken(null);
       }
     } catch {
       setUser(null);
-      setToken(null);
     } finally {
       setIsLoading(false);
     }
@@ -75,21 +65,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     checkAuth();
   }, []);
 
-  const login = async (email: string, pass: string) => {
+  const login = async (email: string, pass: string, otp?: string) => {
     try {
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password: pass }),
+        body: JSON.stringify({ email, password: pass, otp }),
       });
 
       const data = await res.json();
       if (!res.ok) {
-        return { success: false, error: data.error || "Login failed" };
+        return { success: false, error: data.error || "Login failed", mfaRequired: Boolean(data.mfa_required) };
       }
 
       setUser(data.user);
-      setToken(data.access_token);
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message || "Network error" };
@@ -109,11 +98,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { success: false, error: data.error || "Signup failed" };
       }
 
-      if (data.access_token) {
-        setUser(data.user);
-        setToken(data.access_token);
+      if (!data.requires_login) {
+        await checkAuth(); // The role comes from the API
       }
-      return { success: true };
+      return { success: true, requiresLogin: Boolean(data.requires_login) };
     } catch (err: any) {
       return { success: false, error: err.message || "Network error" };
     }
@@ -121,24 +109,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = async () => {
     try {
-      await fetch("/api/auth/logout", { method: "POST" });
+      const csrf = getCsrfToken();
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "include",
+        headers: csrf ? { "X-CSRF-Token": csrf } : {},
+      });
     } finally {
       setUser(null);
-      setToken(null);
       router.push("/login");
     }
   };
 
   const refreshToken = async () => {
     try {
-      const res = await fetch("/api/auth/refresh", { method: "POST" });
-      if (res.ok) {
-        const data = await res.json();
-        setToken(data.access_token);
-        return data.access_token;
-      }
+      const csrf = getCsrfToken();
+      const res = await fetch("/api/auth/refresh", {
+        method: "POST",
+        credentials: "include",
+        headers: csrf ? { "X-CSRF-Token": csrf } : {},
+      });
+      return res.ok;
     } catch {}
-    return null;
+    return false;
   };
 
   const canPerform = (allowedRoles: string[] = ["owner", "admin", "manager"]) => {
@@ -146,7 +139,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, isLoading, login, signup, logout, refreshToken, canPerform }}>
+    <AuthContext.Provider value={{ user, isLoading, login, signup, logout, refreshToken, canPerform }}>
       {children}
     </AuthContext.Provider>
   );

@@ -29,7 +29,6 @@ export default function Sidebar() {
           </Link>
           <Link href="/agents" className={`nav-item ${pathname === "/agents" ? "active" : ""}`}>
             Agents
-            <span className="nav-badge">8 Active</span>
           </Link>
           <Link href="/activity" className={`nav-item ${pathname === "/activity" ? "active" : ""}`}>
             Agent Activity
@@ -46,6 +45,7 @@ export default function Sidebar() {
           <Link href="/inventory" className={`nav-item ${pathname === "/inventory" ? "active" : ""}`}>Inventory</Link>
           <Link href="/procurement" className={`nav-item ${pathname === "/procurement" ? "active" : ""}`}>Procurement</Link>
           <Link href="/operations" className={`nav-item ${pathname === "/operations" ? "active" : ""}`}>Operations</Link>
+          <Link href="/hr" className={`nav-item ${pathname === "/hr" ? "active" : ""}`}>People</Link>
         </div>
 
         <div className="nav-group">

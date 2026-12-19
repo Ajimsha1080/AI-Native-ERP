@@ -1,151 +1,113 @@
 """
-Connector tasks.
+Connector tasks: check an integration connection and read its records.
 
-Background tasks for external service connector operations:
-- Real QuickBooks Online synchronization
-- Generic REST API health checking & data syncing
-- Exponential backoff retry loops
+The adapters retry failed requests themselves, so the tasks do not.
 """
 
-from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
-from uuid import UUID
 import logging
-import asyncio
+import time
+from typing import Any, Dict, Tuple
+from uuid import UUID
 
-from celery import shared_task
-from sqlalchemy import select, update
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from packages.database.core import async_session_scope
-from packages.database.models import IntegrationConnection, Connector
-from packages.connectors.quickbooks import QuickBooksConnector
-from packages.connectors.generic_rest import GenericRestConnector
-from packages.config import get_settings
+from apps.worker.runtime import async_task, tenant_session
+from packages.connectors.base import BaseConnector
+from packages.connectors.registry import PROVIDERS, build_connector, find_provider
+from packages.database.models import Integration, IntegrationConnection
+from packages.database.models.base import utc_now
+from packages.database.models.integration import IntegrationStatus
 
 logger = logging.getLogger("worker.connectors")
-settings = get_settings()
 
 
-def _get_connector_instance(connection_record: Any, connector_type: str) -> Any:
-    """Instantiates the appropriate connector adapter class."""
-    creds = connection_record.connection_config or {}
-    tenant_id = "default_tenant"
-    org_id = "default_org"
-
-    if connector_type.lower() in ["quickbooks", "qbo"]:
-        return QuickBooksConnector(tenant_id=tenant_id, organization_id=org_id, credentials=creds)
-    else:
-        return GenericRestConnector(tenant_id=tenant_id, organization_id=org_id, credentials=creds)
-
-
-@shared_task(bind=True, name="connector.test_connection")
-async def verify_connection_task(
-    self,
-    connection_id: str,
-    test_config: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """Tests connection health against live external endpoints."""
-    start_time = datetime.now(timezone.utc)
-
-
-
-    async with async_session_scope() as session:
-        conn_res = await session.execute(
-            select(IntegrationConnection).where(IntegrationConnection.id == UUID(connection_id))
+async def _load(session: AsyncSession, organization_id: str, connection_id: str) -> Tuple[IntegrationConnection, BaseConnector]:
+    """The connection and its adapter. Connections have no tenant column, so join their integration."""
+    row = (
+        await session.execute(
+            select(IntegrationConnection, Integration.provider)
+            .join(Integration, Integration.id == IntegrationConnection.integration_id)
+            .where(
+                IntegrationConnection.id == UUID(connection_id),
+                Integration.organization_id == UUID(organization_id),
+            )
         )
-        conn = conn_res.scalar_one_or_none()
-        if not conn:
-            raise ValueError(f"IntegrationConnection {connection_id} not found")
+    ).first()
+    if row is None:
+        raise ValueError(f"IntegrationConnection {connection_id} not found")
+    connection, provider_name = row
+    provider = find_provider(provider_name or "") or PROVIDERS["custom"]
+    return connection, build_connector(provider, UUID(organization_id), connection.connection_config or {})
 
-        connector_type = str(conn.connection_type.value if hasattr(conn.connection_type, "value") else conn.connection_type)
-        connector = _get_connector_instance(conn, connector_type)
 
+def _error_text(exc: Exception) -> str:
+    """Without the remote response body, which may contain customer data."""
+    code = getattr(exc, "status_code", None)
+    return f"HTTP {code}" if code else type(exc).__name__
+
+
+@async_task(bind=True, name="connector.test_connection")
+async def verify_connection_task(self, organization_id: str, connection_id: str) -> Dict[str, Any]:
+    """Call the provider once and store whether the connection works."""
+    started = time.perf_counter()
+    async with tenant_session(organization_id) as session:
+        connection, connector = await _load(session, organization_id, connection_id)
+        error = None
+        details: Dict[str, Any] = {}
         try:
-            test_results = await connector.test_connection()
-            is_healthy = test_results.get("status") in ["Healthy", "Connected"]
-            conn.status = "active" if is_healthy else "failed"
-            conn.last_tested_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            conn.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            await session.commit()
+            details = await connector.test_connection()
+            if details.get("status") not in ("Healthy", "Connected"):
+                error = str(details.get("message") or details.get("status"))
+        except Exception as exc:
+            logger.warning("Connection %s failed: %s", connection_id, type(exc).__name__)
+            error = _error_text(exc)
+        finally:
+            await connector.disconnect()
 
-            return {
-                "status": "success" if is_healthy else "failed",
-                "connection_id": connection_id,
-                "provider": connector_type,
-                "details": test_results,
-                "test_time": (datetime.now(timezone.utc) - start_time).total_seconds()
-            }
-        except Exception as e:
-            logger.error(f"Connection test failed for {connection_id}: {e}")
-            conn.status = "failed"
-            await session.commit()
-            return {
-                "status": "failed",
-                "connection_id": connection_id,
-                "error": str(e),
-                "test_time": (datetime.now(timezone.utc) - start_time).total_seconds()
-            }
-
-
-
-@shared_task(bind=True, name="connector.sync_data", max_retries=3)
-async def sync_data_task(
-    self,
-    connection_id: str,
-    sync_config: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """
-    Executes a real sync loop against the external connector with exponential backoff.
-    """
-    start_time = datetime.now(timezone.utc)
-
-    async with async_session_scope() as session:
-        conn_res = await session.execute(
-            select(IntegrationConnection).where(IntegrationConnection.id == UUID(connection_id))
-        )
-        conn = conn_res.scalar_one_or_none()
-        if not conn:
-            raise ValueError(f"IntegrationConnection {connection_id} not found")
-
-        connector_type = str(conn.connection_type.value if hasattr(conn.connection_type, "value") else conn.connection_type)
-        connector = _get_connector_instance(conn, connector_type)
-
-        # Retry loop with exponential backoff
-        max_attempts = 3
-        last_error = None
-
-        for attempt in range(1, max_attempts + 1):
-            try:
-                sync_result = await connector.sync()
-                
-                conn.status = "active"
-                conn.last_sync_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                conn.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                await session.commit()
-
-                duration = (datetime.now(timezone.utc) - start_time).total_seconds()
-                logger.info(f"Sync succeeded for connection {connection_id} on attempt {attempt}")
-                return {
-                    "status": "success",
-                    "connection_id": connection_id,
-                    "provider": connector_type,
-                    "sync_result": sync_result,
-                    "attempt": attempt,
-                    "duration_seconds": duration
-                }
-            except Exception as e:
-                last_error = e
-                logger.warning(f"Sync attempt {attempt} failed for connection {connection_id}: {e}")
-                if attempt < max_attempts:
-                    await asyncio.sleep(2 ** attempt)  # 2s, 4s backoff
-
-        # If all attempts failed
-        conn.status = "failed"
+        connection.status = IntegrationStatus.FAILED if error else IntegrationStatus.ACTIVE
+        connection.health_error = error
+        connection.last_health_check_at = utc_now()
+        if not error:
+            connection.is_verified = True
+            connection.last_verified_at = utc_now()
         await session.commit()
-        return {
-            "status": "failed",
-            "connection_id": connection_id,
-            "error": str(last_error),
-            "attempts_made": max_attempts,
-            "duration_seconds": (datetime.now(timezone.utc) - start_time).total_seconds()
-        }
+    return {
+        "status": "failed" if error else "success",
+        "connection_id": connection_id,
+        "details": details,
+        "error": error,
+        "test_time": round(time.perf_counter() - started, 3),
+    }
+
+
+@async_task(bind=True, name="connector.sync_data")
+async def sync_data_task(self, organization_id: str, connection_id: str) -> Dict[str, Any]:
+    """Read all records the provider offers and store the outcome. Records are counted, not imported."""
+    started = time.perf_counter()
+    async with tenant_session(organization_id) as session:
+        connection, connector = await _load(session, organization_id, connection_id)
+        error = None
+        result: Dict[str, Any] = {}
+        try:
+            result = await connector.sync()
+        except Exception as exc:
+            logger.warning("Sync of connection %s failed: %s", connection_id, type(exc).__name__)
+            error = _error_text(exc)
+        finally:
+            await connector.disconnect()
+
+        connection.status = IntegrationStatus.FAILED if error else IntegrationStatus.ACTIVE
+        connection.health_error = error
+        if not error:
+            connection.last_sync_at = utc_now()
+            if connector.credentials != connection.connection_config:
+                connection.connection_config = dict(connector.credentials)  # refreshed OAuth tokens
+        await session.commit()
+    return {
+        "status": "failed" if error else "success",
+        "connection_id": connection_id,
+        "sync_result": result,
+        "error": error,
+        "duration_seconds": round(time.perf_counter() - started, 3),
+    }

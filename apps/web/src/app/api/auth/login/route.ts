@@ -1,17 +1,17 @@
+import { randomBytes } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-
-const API_BASE = process.env.INTERNAL_API_URL || process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8010";
+import { API_BASE, backendHeaders, errorText } from "@/lib/backend";
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { email, password } = body;
+    const { email, password, otp } = body;
 
     // 1. Authenticate against real backend
     const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
+      headers: backendHeaders(req),
+      body: JSON.stringify({ email, password, otp: otp || null }),
     });
 
     const data = await res.json();
@@ -19,7 +19,7 @@ export async function POST(req: NextRequest) {
     // 2. Stop-Ship: NEVER fabricate tokens if backend fails. Return actual error.
     if (!res.ok) {
       return NextResponse.json(
-        { error: data.detail || "Authentication failed" },
+        { error: errorText(data, "Authentication failed"), mfa_required: res.headers.get("X-MFA-Required") === "true" },
         { status: res.status }
       );
     }
@@ -31,9 +31,7 @@ export async function POST(req: NextRequest) {
     try {
       const meRes = await fetch(`${API_BASE}/api/v1/auth/me`, {
         method: "GET",
-        headers: {
-          "Authorization": `Bearer ${access_token}`,
-        },
+        headers: backendHeaders(req, { Authorization: `Bearer ${access_token}` }),
       });
       if (meRes.ok) {
         userProfile = await meRes.json();
@@ -42,18 +40,17 @@ export async function POST(req: NextRequest) {
       // Fallback if me endpoint is unreachable
     }
 
-    const isProduction = process.env.NODE_ENV === "production";
+    const isSecure = req.nextUrl.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https";
 
     const response = NextResponse.json({
       success: true,
       user: userProfile || { email },
-      access_token,
     });
 
     // 4. Secure HttpOnly cookies for tokens
     response.cookies.set("access_token", access_token, {
       httpOnly: true,
-      secure: isProduction,
+      secure: isSecure,
       sameSite: "lax",
       maxAge: expires_in || 1800,
       path: "/",
@@ -61,7 +58,15 @@ export async function POST(req: NextRequest) {
 
     response.cookies.set("refresh_token", refresh_token, {
       httpOnly: true,
-      secure: isProduction,
+      secure: isSecure,
+      sameSite: "lax",
+      maxAge: 7 * 24 * 60 * 60,
+      path: "/",
+    });
+
+    response.cookies.set("csrf_token", randomBytes(32).toString("hex"), {
+      httpOnly: false,
+      secure: isSecure,
       sameSite: "lax",
       maxAge: 7 * 24 * 60 * 60,
       path: "/",

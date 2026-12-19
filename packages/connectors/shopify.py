@@ -13,7 +13,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from packages.connectors.base import BaseConnector
+from packages.connectors.base import BaseConnector, retry_delay
+from packages.security.outbound import public_http_client
 
 logger = logging.getLogger("connectors.shopify")
 
@@ -46,7 +47,7 @@ class ShopifyConnector(BaseConnector):
     ):
         super().__init__(tenant_id, organization_id, credentials)
         
-        shop_domain = credentials.get("shop_domain") or credentials.get("store_url") or "myshopify.com"
+        shop_domain = credentials.get("shop_domain") or credentials.get("store_url") or ""
         # Normalize domain to https://{shop}.myshopify.com
         if not shop_domain.startswith("http"):
             shop_domain = f"https://{shop_domain}"
@@ -58,7 +59,7 @@ class ShopifyConnector(BaseConnector):
         
         self.base_url = f"{self.shop_url}/admin/api/{self.API_VERSION}"
         self._custom_client = client is not None
-        self.client = client or httpx.AsyncClient(timeout=30.0)
+        self.client = client or public_http_client()
 
     def _get_headers(self) -> Dict[str, str]:
         return {
@@ -92,7 +93,7 @@ class ShopifyConnector(BaseConnector):
                     pass
 
             if response.status_code in (429, 500, 502, 503, 504) and attempt <= self.max_retries:
-                retry_after = float(response.headers.get("Retry-After", self.backoff_factor * (2 ** (attempt - 1))))
+                retry_after = retry_delay(response, self.backoff_factor * (2 ** (attempt - 1)))
                 logger.warning(f"Shopify API status {response.status_code}. Retrying in {retry_after:.2f}s (attempt {attempt}/{self.max_retries})...")
                 await asyncio.sleep(retry_after)
                 return await self._request_with_retry(method, url, params=params, json_data=json_data, attempt=attempt + 1)
@@ -117,12 +118,7 @@ class ShopifyConnector(BaseConnector):
         
         if response.status_code == 200:
             data = response.json().get("shop", {})
-            latency = 10.0
-            try:
-                if hasattr(response, "_elapsed") and response._elapsed is not None:
-                    latency = round(response.elapsed.total_seconds() * 1000, 2)
-            except Exception:
-                pass
+            latency = round(response.elapsed.total_seconds() * 1000, 2) if hasattr(response, "_elapsed") else None
 
             return {
                 "status": "Healthy",
@@ -311,6 +307,7 @@ class ShopifyConnector(BaseConnector):
             "products_synced": len(products),
             "orders_synced": len(orders),
             "customers_synced": len(customers),
+            "records_processed": len(products) + len(orders) + len(customers),
             "synced_at": datetime.now(timezone.utc).isoformat()
         }
 

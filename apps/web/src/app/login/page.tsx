@@ -8,25 +8,31 @@ import { useAuth } from "../../lib/auth-context";
 function LoginForm() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [otp, setOtp] = useState("");
+  const [needsCode, setNeedsCode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   const { login } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
-  const redirect = searchParams.get("redirect") || "/";
+  // Only paths of this site: "//host" and "/\\host" would lead to another one
+  const requested = searchParams.get("redirect") || "/";
+  const redirect = /^\/(?![/\\])/.test(requested) ? requested : "/";
 
   const handleLogin = async (loginEmail: string, loginPass: string) => {
     setError(null);
     setLoading(true);
 
-    const res = await login(loginEmail, loginPass);
+    const res = await login(loginEmail, loginPass, otp || undefined);
     setLoading(false);
 
     if (res.success) {
       router.push(redirect);
       router.refresh();
     } else {
+      setNeedsCode(Boolean(res.mfaRequired));
+      setOtp("");
       setError(res.error || "Invalid email or password");
     }
   };
@@ -86,6 +92,24 @@ function LoginForm() {
             />
           </div>
 
+          {needsCode && (
+            <div>
+              <label htmlFor="otp" style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--text-faint)", textTransform: "uppercase", marginBottom: "6px" }}>
+                Authenticator or recovery code
+              </label>
+              <input
+                id="otp"
+                required
+                autoFocus
+                autoComplete="one-time-code"
+                className="ai-cmd-input"
+                style={{ width: "100%", padding: "12px 14px", fontSize: "14px", borderRadius: "8px" }}
+                value={otp}
+                onChange={(e) => setOtp(e.target.value)}
+              />
+            </div>
+          )}
+
           <button
             type="submit"
             disabled={loading}
@@ -96,7 +120,19 @@ function LoginForm() {
           </button>
         </form>
 
-        <div style={{ marginTop: "20px", textAlign: "center", fontSize: "13px", color: "var(--text-dim)" }}>
+        {searchParams.get("registered") && !error && (
+          <p role="status" style={{ marginTop: "20px", fontSize: "13px", color: "var(--verified)" }}>
+            Your workspace is ready. Please open the link in the email we sent you, then sign in.
+          </p>
+        )}
+
+        <div style={{ marginTop: "20px", textAlign: "center", fontSize: "13px" }}>
+          <Link href="/forgot-password" style={{ color: "var(--ai-core)", fontWeight: 600, textDecoration: "none" }}>
+            Forgot your password?
+          </Link>
+        </div>
+
+        <div style={{ marginTop: "12px", textAlign: "center", fontSize: "13px", color: "var(--text-dim)" }}>
           Don&apos;t have an enterprise workspace?{" "}
           <Link href="/signup" style={{ color: "var(--ai-core)", fontWeight: 600, textDecoration: "none" }}>
             Create one

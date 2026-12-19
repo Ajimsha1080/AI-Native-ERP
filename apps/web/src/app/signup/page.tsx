@@ -33,7 +33,7 @@ export default function SignupPage() {
     setLoading(false);
 
     if (res.success) {
-      router.push("/");
+      router.push(res.requiresLogin ? "/login?registered=1" : "/");
       router.refresh();
     } else {
       setError(res.error || "Registration failed");

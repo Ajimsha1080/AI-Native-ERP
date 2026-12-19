@@ -14,6 +14,11 @@ from uuid import uuid4
 from .base import TenantIDMixin, Base, EnumCol, utc_now
 
 
+# Names of the events the login route records and the security page counts
+LOGIN_SUCCEEDED = "Login"
+LOGIN_FAILED = "Login failed"
+
+
 class AuditEventType(str, Enum):
     """Audit event types."""
     USER_LOGIN = "user_login"
@@ -28,12 +33,16 @@ class AuditEventType(str, Enum):
     AGENT_DELETE = "agent_delete"
     AGENT_EXECUTE = "agent_execute"
     ACTION_CREATE = "action_create"
+    ACTION_UPDATE = "action_update"
+    SUPPORT_REQUEST = "support_request"
+    WEBHOOK_RECEIVED = "webhook_received"
     ACTION_APPROVE = "action_approve"
     ACTION_REJECT = "action_reject"
     ACTION_EXECUTE = "action_execute"
     ACTION_VERIFY = "action_verify"
     ACTION_FAILED = "action_failed"
     CONNECTOR_CONNECT = "connector_connect"
+    CONNECTOR_DISCONNECT = "connector_disconnect"
     CONNECTOR_SYNC = "connector_sync"
     DATA_SOURCE_SYNC = "data_source_sync"
     WORKFLOW_EXECUTE = "workflow_execute"

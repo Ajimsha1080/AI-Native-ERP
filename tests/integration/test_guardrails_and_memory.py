@@ -14,6 +14,7 @@ Covers:
 
 import pytest
 import uuid
+from tests.conftest import member_token
 from packages.security.guardrails import guardrails, AIGuardrailEngine
 from packages.agents.memory import memory_manager, AgentMemoryEngine, MemoryManager
 
@@ -257,7 +258,7 @@ async def test_dashboard_command_and_home_optional_auth():
         assert res_cmd_unauth.status_code == 401
 
         # 2. Authenticated requests with token succeed
-        token = create_access_token(user_id=uuid4(), org_id=uuid4(), role="admin")
+        token = await member_token(user_id=uuid4(), org_id=uuid4(), role="admin")
         headers = {"Authorization": f"Bearer {token}"}
 
         res_home = await client.get("/api/v1/dashboard/home", headers=headers)
@@ -312,7 +313,7 @@ async def test_credit_card_and_sensitive_data_exfiltration_blocked_and_masked():
     from packages.auth.tokens import create_access_token
     from uuid import uuid4
 
-    token = create_access_token(user_id=uuid4(), org_id=uuid4(), role="admin")
+    token = await member_token(user_id=uuid4(), org_id=uuid4(), role="admin")
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         res = await client.post(

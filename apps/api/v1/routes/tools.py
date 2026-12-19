@@ -8,17 +8,18 @@ import time
 from typing import List, Optional, Dict, Any
 from uuid import UUID
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, status, Query, Path
+from fastapi import APIRouter, Body, Depends, HTTPException, status, Query, Path
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, and_, or_, func
 
-from packages.database.models import Tool, User, Agent, AgentTool
-from packages.database.tenant_context import TenantDB
-from packages.auth.dependencies import CurrentUser, require_min_role
-from packages.schemas.tools import (
-    ToolCreate, ToolUpdate, ToolResponse, ToolResponseWithConfig,
-    ToolExecutionRequest, ToolExecutionResponse, ToolType
-)
+from packages.database.models import Agent, AgentTool, Tool
+from packages.database.tenant_context import TenantDB, get_tenant_db
+from packages.auth.dependencies import CurrentUser, UserTokenPayload, get_current_user, require_min_role
+from packages.database.models.tool import ToolCategory, ToolStatus
+from packages.erp.validation import ErpValidationError
+from packages.tools.erp_tools import ERP_TOOL_SCHEMAS, READ_TOOLS, WRITE_TOOLS, AgentToolLayer, UnknownToolError
+
+from ..schemas.agent import ToolCreate, ToolExecutionRequest, ToolExecutionResponse, ToolResponse, ToolUpdate
 
 router = APIRouter(prefix="/tools", tags=["tools"])
 
@@ -27,21 +28,32 @@ def _utc_now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+@router.get("/builtin")
+async def list_builtin_tools(current_user: CurrentUser):
+    """The tools this server implements, with the inputs each one takes."""
+    return [
+        {
+            "name": schema["function"]["name"],
+            "description": schema["function"]["description"],
+            "changes_data": schema["function"]["name"] in WRITE_TOOLS,
+            "parameters": schema["function"]["parameters"],
+        }
+        for schema in ERP_TOOL_SCHEMAS
+    ]
+
+
 @router.get("/", response_model=List[ToolResponse])
 async def list_tools(
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
-    tool_type: Optional[ToolType] = Query(None, description="Filter by tool type"),
-    category: Optional[str] = Query(None, description="Filter by category"),
+    category: Optional[ToolCategory] = Query(None, description="Filter by category"),
     search: Optional[str] = Query(None, description="Search in name and description"),
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser),
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user),
 ):
     """List available tools for current tenant."""
     query = select(Tool).where(Tool.organization_id == current_user.organization_id)
     
-    if tool_type:
-        query = query.where(Tool.type == tool_type)
     if category:
         query = query.where(Tool.category == category)
     if search:
@@ -58,8 +70,8 @@ async def list_tools(
 
 @router.get("/categories", response_model=List[str])
 async def get_tool_categories(
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get all tool categories."""
     result = await db.execute(
@@ -72,17 +84,10 @@ async def get_tool_categories(
 
 @router.get("/stats", response_model=Dict[str, Any])
 async def get_tool_stats(
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get tool statistics for current tenant."""
-    type_counts = await db.execute(
-        select(Tool.type, func.count(Tool.id))
-        .where(Tool.organization_id == current_user.organization_id)
-        .group_by(Tool.type)
-    )
-    type_stats = {row[0]: row[1] for row in type_counts.fetchall()}
-    
     category_counts = await db.execute(
         select(Tool.category, func.count(Tool.id))
         .where(Tool.organization_id == current_user.organization_id)
@@ -97,7 +102,6 @@ async def get_tool_stats(
     
     return {
         "total_count": total_count,
-        "type_distribution": type_stats,
         "category_distribution": category_stats
     }
 
@@ -105,8 +109,8 @@ async def get_tool_stats(
 @router.get("/available/{agent_id}", response_model=List[ToolResponse])
 async def get_available_tools_for_agent(
     agent_id: UUID,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get tools available for a specific agent."""
     result = await db.execute(
@@ -132,18 +136,18 @@ async def get_available_tools_for_agent(
     tools = assigned.scalars().all()
     if not tools:
         all_tools = await db.execute(
-            select(Tool).where(Tool.organization_id == current_user.organization_id, Tool.is_enabled == True)
+            select(Tool).where(Tool.organization_id == current_user.organization_id, Tool.is_active == True)
         )
         tools = all_tools.scalars().all()
     
     return tools
 
 
-@router.get("/{tool_id}", response_model=ToolResponseWithConfig)
+@router.get("/{tool_id}", response_model=ToolResponse)
 async def get_tool(
     tool_id: UUID = Path(..., description="Tool ID"),
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get tool details with configuration."""
     result = await db.execute(
@@ -163,21 +167,23 @@ async def get_tool(
 @router.post("/", response_model=ToolResponse, status_code=status.HTTP_201_CREATED)
 async def create_tool(
     tool: ToolCreate,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Create a new tool (manager or above)."""
     result = await db.execute(
-        select(Tool).where(Tool.name == tool.name, Tool.organization_id == current_user.organization_id)
+        select(Tool).where(Tool.slug == tool.slug, Tool.organization_id == current_user.organization_id)
     )
     if result.scalar_one_or_none():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Tool with this name already exists"
+            detail="Tool with this slug already exists"
         )
     
     tool_data = tool.model_dump()
     tool_data["organization_id"] = current_user.organization_id
+    tool_data["created_by_id"] = current_user.id
+    tool_data["status"] = ToolStatus.INACTIVE
     db_tool = Tool(**tool_data)
     db.add(db_tool)
     await db.commit()
@@ -190,8 +196,8 @@ async def create_tool(
 async def update_tool(
     tool_id: UUID,
     tool_update: ToolUpdate,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Update tool (manager or above)."""
     result = await db.execute(
@@ -219,8 +225,8 @@ async def update_tool(
 @router.delete("/{tool_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_tool(
     tool_id: UUID,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Delete tool (manager or above)."""
     result = await db.execute(
@@ -237,7 +243,7 @@ async def delete_tool(
     agent_tool_result = await db.execute(
         select(AgentTool).where(AgentTool.tool_id == tool_id)
     )
-    if agent_tool_result.scalar_one_or_none():
+    if agent_tool_result.first():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete tool that is being used by agents"
@@ -250,8 +256,8 @@ async def delete_tool(
 @router.post("/{tool_id}/enable", response_model=ToolResponse)
 async def enable_tool(
     tool_id: UUID,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Enable a tool (manager or above)."""
     result = await db.execute(
@@ -265,7 +271,14 @@ async def enable_tool(
             detail="Tool not found"
         )
     
-    tool.is_enabled = True
+    if tool.slug not in READ_TOOLS | WRITE_TOOLS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"'{tool.slug}' has no implementation on this server, so it cannot be enabled. "
+            f"Available: {', '.join(sorted(READ_TOOLS | WRITE_TOOLS))}",
+        )
+    tool.is_active = True
+    tool.status = ToolStatus.ACTIVE
     await db.commit()
     await db.refresh(tool)
     
@@ -275,8 +288,8 @@ async def enable_tool(
 @router.post("/{tool_id}/disable", response_model=ToolResponse)
 async def disable_tool(
     tool_id: UUID,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Disable a tool (manager or above)."""
     result = await db.execute(
@@ -290,7 +303,8 @@ async def disable_tool(
             detail="Tool not found"
         )
     
-    tool.is_enabled = False
+    tool.is_active = False
+    tool.status = ToolStatus.INACTIVE
     await db.commit()
     await db.refresh(tool)
     
@@ -300,11 +314,11 @@ async def disable_tool(
 @router.post("/{tool_id}/validate", response_model=Dict[str, Any])
 async def validate_tool_inputs(
     tool_id: UUID,
-    inputs: Dict[str, Any],
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    inputs: Dict[str, Any] = Body(default_factory=dict),
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
-    """Validate tool inputs against schema."""
+    """Validate tool inputs against schema. No body means no inputs."""
     result = await db.execute(
         select(Tool).where(Tool.id == tool_id, Tool.organization_id == current_user.organization_id)
     )
@@ -336,8 +350,8 @@ async def validate_tool_inputs(
 async def execute_tool(
     tool_id: UUID,
     request: ToolExecutionRequest,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Execute a tool (manager or above)."""
     result = await db.execute(
@@ -351,35 +365,21 @@ async def execute_tool(
             detail="Tool not found"
         )
     
+    if not tool.is_active:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Tool is disabled")
+
     start_time = time.time()
-    from packages.tools.erp_tools import AgentToolLayer
-    tool_layer = AgentToolLayer(db_session=db)
-    tool_slug = str(tool.slug or tool.name).lower()
-
+    tool_layer = AgentToolLayer(
+        current_user.organization_id, user_id=current_user.id, readable_departments=current_user.readable_departments
+    )
     try:
-        inputs = request.inputs or {}
-        if "inventory" in tool_slug:
-            output = await tool_layer.get_inventory(sku=inputs.get("sku"))
-        elif "purchase" in tool_slug:
-            output = await tool_layer.create_purchase_order(
-                supplier_id=inputs.get("supplier_id", "SUP-DEFAULT"),
-                items=inputs.get("items", []),
-                amount=float(inputs.get("amount", 500.00))
-            )
-        elif "invoice" in tool_slug:
-            output = await tool_layer.create_invoice(
-                customer_id=inputs.get("customer_id", "CUST-DEFAULT"),
-                amount=float(inputs.get("amount", 250.00))
-            )
-        elif "customer" in tool_slug:
-            output = await tool_layer.get_customers()
-        else:
-            output = {"result": f"Executed tool {tool.name}", "inputs": inputs}
-
-        execution_status = "success"
-    except Exception as e:
-        output = {"error": str(e)}
-        execution_status = "error"
+        output = await tool_layer.run(tool.slug, request.inputs)
+    except UnknownToolError as exc:
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+    except ErpValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    pending = isinstance(output, dict) and output.get("status") == "approval_required"
+    execution_status = "approval_required" if pending else "success"
 
     duration = round(time.time() - start_time, 3)
 
@@ -389,5 +389,5 @@ async def execute_tool(
         "status": execution_status,
         "output": output,
         "execution_time": duration,
-        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        "timestamp": datetime.now(timezone.utc)
     }

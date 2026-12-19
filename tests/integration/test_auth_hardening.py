@@ -27,10 +27,9 @@ from packages.auth.password import hash_password, validate_password_policy
 from packages.auth.tokens import TokenBlacklist, create_access_token, decode_token
 from packages.database.models import Organization, OrganizationMember, OrganizationMemberRole, RefreshToken, SingleUseToken, User
 from packages.database.tenant_context import set_tenant_context
-from tests.conftest import ASYNC_TEST_DB_URL
+from tests.conftest import APP_DB_URL, ASYNC_TEST_DB_URL
 
 # Connect as unprivileged non-superuser app_user to verify strict RLS enforcement
-APP_DB_URL = ASYNC_TEST_DB_URL.replace("postgres:postgres@", "app_user:app_pass@") if "postgres:postgres@" in ASYNC_TEST_DB_URL else ASYNC_TEST_DB_URL
 
 
 def test_password_policy_server_enforcement():

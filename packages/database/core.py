@@ -7,7 +7,7 @@ and health diagnostics.
 """
 
 from contextlib import contextmanager, asynccontextmanager
-from typing import Generator, AsyncGenerator, Optional, Dict, Any
+from typing import Any, AsyncGenerator, Dict, Generator, List, Optional
 import time
 import os
 import sys
@@ -283,22 +283,79 @@ def get_rls_tables() -> List[str]:
     return sorted(list(rls_tables))
 
 
-async def create_rls_policies() -> None:
+# Tenant tables without an organization_id: (foreign key column, parent table). A row is
+# visible when its parent is, which the parent's own policy decides.
+CHILD_TABLE_PARENTS = {
+    "action_execution_logs": ("action_id", "actions"),
+    "agent_executions": ("agent_id", "agents"),
+    "agent_tools": ("agent_id", "agents"),
+    "approvals": ("action_id", "actions"),
+    "connector_configs": ("connector_id", "connectors"),
+    "connector_sync_logs": ("connector_id", "connectors"),
+    "document_versions": ("document_id", "documents"),
+    "integration_connections": ("integration_id", "integrations"),
+    "knowledge_chunks": ("knowledge_document_id", "knowledge_documents"),
+    "knowledge_documents": ("document_id", "documents"),
+    "tool_permissions": ("tool_id", "tools"),
+    "workflow_executions": ("workflow_id", "workflows"),
+    "workflow_step_executions": ("workflow_execution_id", "workflow_executions"),
+    "workflow_steps": ("workflow_id", "workflows"),
+}
+
+
+def child_policy_statements() -> List[str]:
+    """Policies for CHILD_TABLE_PARENTS."""
+    statements = []
+    for table, (column, parent) in CHILD_TABLE_PARENTS.items():
+        visible = f"EXISTS (SELECT 1 FROM {parent} p WHERE p.id = {table}.{column})"  # nosec B608
+        statements += [
+            f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;",
+            f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY;",
+            f"DROP POLICY IF EXISTS tenant_isolation ON {table};",
+            f"CREATE POLICY tenant_isolation ON {table} FOR ALL USING ({visible}) WITH CHECK ({visible});",
+        ]
+    return statements
+
+
+def auth_lookup_policy_statements() -> List[str]:
+    """
+    Policies that let authentication find one account before its tenant is known.
+
+    Login starts with only an email, and token refresh with only a user id, so the
+    tenant_isolation policy would hide every row. These SELECT-only policies expose
+    just the row matching the identity named in app.auth_email / app.auth_user_id.
+    Both settings are transaction-local and only set by set_auth_lookup().
+    """
+    return [
+        'DROP POLICY IF EXISTS auth_lookup ON users;',
+        "CREATE POLICY auth_lookup ON users FOR SELECT USING ("
+        "lower(email) = lower(NULLIF(current_setting('app.auth_email', true), '')) "
+        "OR id = NULLIF(current_setting('app.auth_user_id', true), '')::uuid);",
+    ]
+
+
+async def create_rls_policies(target_engine: Any = None) -> None:
     """
     Enable PostgreSQL Row-Level Security on all tenant-scoped tables.
 
     Creates a tenant_isolation policy with explicit USING and WITH CHECK clauses:
     - USING: restricts SELECT, UPDATE, DELETE queries to rows matching app.tenant_id
     - WITH CHECK: restricts INSERT and UPDATE writes to rows matching app.tenant_id
+
+    Only the owner of the tables may do this; pass its engine as target_engine when the
+    application itself connects as the restricted role.
     """
     if is_sqlite:
         return
 
     tables = get_rls_tables()
-    async with async_engine.begin() as conn:
+    async with (target_engine or async_engine).begin() as conn:
+        for statement in auth_lookup_policy_statements() + child_policy_statements():
+            await conn.execute(text(statement))
         for table in tables:
             try:
-                # Enable and Force RLS on the table (enforces isolation even for table owners/superusers)
+                # Enable and Force RLS on the table (enforces isolation for the table owner too;
+                # superusers and BYPASSRLS roles are never restricted by PostgreSQL)
                 await conn.execute(
                     text(f"ALTER TABLE IF EXISTS {table} ENABLE ROW LEVEL SECURITY;")
                 )
@@ -341,15 +398,35 @@ async def assert_rls_policies_active() -> None:
                 "AND table_name != 'organizations';"
             )
         )
-        required_tables = {row[0] for row in schema_res.fetchall()}
+        required_tables = {row[0] for row in schema_res.fetchall()} | set(CHILD_TABLE_PARENTS)
 
-        # 2. Query pg_policies for active tenant_isolation policies
+        # 2. Tables whose PERMISSIVE tenant_isolation policy exists and where RLS is enabled and
+        #    forced. A RESTRICTIVE policy on its own grants nothing, so it does not count.
         res = await conn.execute(
             text(
-                "SELECT tablename FROM pg_policies WHERE policyname = 'tenant_isolation';"
+                "SELECT p.tablename FROM pg_policies p "
+                "JOIN pg_class c ON c.relname = p.tablename "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = p.schemaname "
+                "WHERE p.schemaname = 'public' AND p.policyname = 'tenant_isolation' "
+                "AND p.permissive = 'PERMISSIVE' AND c.relrowsecurity AND c.relforcerowsecurity;"
             )
         )
         active_tables = {row[0] for row in res.fetchall()}
+
+        # 3. A role that bypasses RLS makes every policy meaningless.
+        bypasses = (
+            await conn.execute(
+                text("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user;")
+            )
+        ).scalar()
+        if bypasses:
+            message = (
+                "The database role used by the application bypasses Row-Level Security. "
+                "Connect as the restricted 'app_user' role."
+            )
+            if ENVIRONMENT in ("production", "prod", "staging"):
+                raise RuntimeError(f"STOP-SHIP RLS SECURITY FAILURE: {message}")
+            logger.warning(message)
 
         missing = required_tables - active_tables
         if missing:

@@ -25,9 +25,10 @@ from uuid import UUID
 import stripe
 import structlog
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from packages.config.settings import settings
+from packages.database.tenant_context import set_tenant_context
 from packages.database.core import AsyncSessionLocal
 from packages.database.models.audit import AuditEvent, AuditEventType
 from packages.database.models.billing import ProcessedStripeEvent
@@ -40,12 +41,16 @@ if settings.stripe_secret_key:
     stripe.api_key = settings.stripe_secret_key
 
 
-ALLOWED_REDIRECT_ORIGINS = {
+LOCAL_REDIRECT_ORIGINS = {
     "http://localhost:3000",
     "https://localhost:3000",
     "http://127.0.0.1:3000",
     "https://127.0.0.1:3000",
 }
+
+
+def _billing_url(path: str = "") -> str:
+    return f"{settings.frontend_url.rstrip('/')}/billing{path}"
 
 
 def validate_redirect_url(url: str) -> None:
@@ -56,7 +61,10 @@ def validate_redirect_url(url: str) -> None:
     origin = f"{parsed.scheme}://{parsed.netloc}".lower()
     
     # Check if origin in predefined origins or matches CORS origins
-    allowed = set(ALLOWED_REDIRECT_ORIGINS)
+    frontend = urlparse(settings.frontend_url)
+    allowed = {f"{frontend.scheme}://{frontend.netloc}".lower()}
+    if not settings.is_production:
+        allowed |= LOCAL_REDIRECT_ORIGINS
     if hasattr(settings, "cors_origins") and settings.cors_origins:
         for co in settings.cors_origins:
             if co != "*":
@@ -91,10 +99,12 @@ class StripeBillingClient:
     async def create_checkout_session(
         organization_id: UUID,
         plan: str,  # "pro" or "enterprise"
-        success_url: str = "http://localhost:3000/billing/success",
-        cancel_url: str = "http://localhost:3000/billing/cancel",
+        success_url: Optional[str] = None,
+        cancel_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Creates a Stripe Checkout Session for subscription upgrading."""
+        success_url = success_url or _billing_url("?checkout=success")
+        cancel_url = cancel_url or _billing_url("?checkout=canceled")
         validate_redirect_url(success_url)
         validate_redirect_url(cancel_url)
 
@@ -127,7 +137,7 @@ class StripeBillingClient:
             payment_method_types=["card"],
             line_items=[{"price": price_id, "quantity": 1}],
             mode="subscription",
-            success_url=success_url + "?session_id={CHECKOUT_SESSION_ID}",
+            success_url=success_url + ("&" if "?" in success_url else "?") + "session_id={CHECKOUT_SESSION_ID}",
             cancel_url=cancel_url,
             client_reference_id=str(organization_id),
             metadata={"organization_id": str(organization_id), "plan": plan},
@@ -138,9 +148,10 @@ class StripeBillingClient:
     @staticmethod
     async def create_portal_session(
         organization_id: UUID,
-        return_url: str = "http://localhost:3000/billing",
+        return_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Creates a Stripe Customer Billing Portal session."""
+        return_url = return_url or _billing_url()
         validate_redirect_url(return_url)
 
         env = (settings.environment or "").strip().lower()
@@ -186,11 +197,16 @@ class StripeBillingClient:
 
             sub_id = (org.settings or {}).get("stripe_subscription_id")
 
-        if not sub_id or not settings.stripe_secret_key:
-            return {
-                "status": "pending_webhook",
-                "message": "Cancellation requested. Subscription will terminate at the end of the current billing cycle.",
-            }
+        if not settings.stripe_secret_key or not settings.stripe_secret_key.strip():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Stripe billing is not configured. STRIPE_SECRET_KEY is required.",
+            )
+        if not sub_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No active Stripe subscription found for this organization.",
+            )
 
         # Modify subscription in Stripe asynchronously
         await asyncio.to_thread(
@@ -236,8 +252,11 @@ class StripeBillingClient:
                     for inv in stripe_invoices.data
                 ]
             except Exception as e:
-                logger.warning(f"Failed to fetch invoices from Stripe for customer {cust_id}: {e}")
-                return []
+                logger.error("Failed to fetch invoices from Stripe for customer %s: %s", cust_id, e)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Failed to retrieve invoices from Stripe: {e}",
+                )
 
     @staticmethod
     async def handle_webhook(payload: bytes, sig_header: str) -> Dict[str, Any]:
@@ -289,27 +308,24 @@ class StripeBillingClient:
 
             # Helper to find organization by metadata or stripe_customer_id
             async def _find_org(org_id_str: Optional[str], cust_id: Optional[str]) -> Optional[Organization]:
+                org = None
                 if org_id_str:
                     try:
-                        res = await session.execute(select(Organization).where(Organization.id == UUID(org_id_str)))
-                        org = res.scalar_one_or_none()
-                        if org:
-                            return org
-                    except Exception:
-                        pass
-                if cust_id:
-                    # Search by stripe_customer_id stored in settings JSON using native ->> operator
-                    from sqlalchemy import text
-                    res = await session.execute(
-                        select(Organization).where(
-                            text("settings ->> 'stripe_customer_id' = :cust_id")
-                        ),
-                        {"cust_id": cust_id},
-                    )
-                    org = res.scalar_one_or_none()
-                    if org:
-                        return org
-                return None
+                        org = await session.get(Organization, UUID(org_id_str))
+                    except ValueError:
+                        struct_logger.warning("webhook.invalid_organization_id", event_id=event_id)
+                if org is None and cust_id:
+                    org = (
+                        await session.execute(
+                            select(Organization).where(
+                                text("settings ->> 'stripe_customer_id' = :cust_id").bindparams(cust_id=cust_id)
+                            )
+                        )
+                    ).scalar_one_or_none()
+                if org is not None:
+                    # Row-Level Security only accepts the audit event for the current tenant
+                    await set_tenant_context(session, org.id)
+                return org
 
             # 1. Checkout completed
             if event_type == "checkout.session.completed":

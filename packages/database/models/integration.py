@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from uuid import uuid4
 
 from .base import TenantIDMixin, Base, EnumCol, utc_now
+from packages.security.encryption import EncryptedJSON, EncryptedString
 
 
 class IntegrationType(str, Enum):
@@ -92,15 +93,15 @@ class IntegrationConnection(Base):
         nullable=False,
         index=True
     )
-    connection_config = Column(JSON, nullable=True)  # Auth details, endpoints, etc.
+    connection_config = Column(EncryptedJSON, nullable=True)  # Auth details, endpoints, etc.
 
     # Authentication
-    api_key = Column(String(500), nullable=True)
-    api_secret = Column(String(500), nullable=True)  # Encrypted
-    oauth_token = Column(JSON, nullable=True)  # Access token, refresh token
+    api_key = Column(EncryptedString, nullable=True)
+    api_secret = Column(EncryptedString, nullable=True)
+    oauth_token = Column(EncryptedJSON, nullable=True)  # Access token, refresh token
     username = Column(String(255), nullable=True)
-    password = Column(String(500), nullable=True)  # Encrypted
-    connection_string = Column(Text, nullable=True)  # Encrypted
+    password = Column(EncryptedString, nullable=True)
+    connection_string = Column(EncryptedString, nullable=True)
 
     # Status
     status = Column(
@@ -144,7 +145,7 @@ class IntegrationConnection(Base):
     # Webhooks
     has_webhooks = Column(Boolean, default=False)
     webhook_url = Column(String(500), nullable=True)
-    webhook_secret = Column(String(500), nullable=True)  # Encrypted
+    webhook_secret = Column(EncryptedString, nullable=True)
 
     # Audit
     created_by_id = Column(

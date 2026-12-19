@@ -56,3 +56,25 @@ variable "alarm_email" {
   default     = "devops-alerts@example.com"
   description = "Email address to receive CloudWatch alerts"
 }
+
+variable "smtp_host" {
+  type        = string
+  description = "Mail server for verification, invitation and password emails"
+}
+
+variable "smtp_port" {
+  type        = number
+  default     = 587
+  description = "Port of the mail server (587 with STARTTLS, 465 with TLS)"
+}
+
+variable "email_from" {
+  type        = string
+  description = "Sender address of all emails; the mail server must accept it"
+}
+
+variable "image_tag" {
+  type        = string
+  default     = "sha-unset"
+  description = "Git commit SHA image tag for immutable deployments and rollback"
+}

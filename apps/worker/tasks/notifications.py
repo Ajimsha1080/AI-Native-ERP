@@ -1,28 +1,25 @@
 """
-Notification tasks.
-
-Production-grade background tasks for sending email and in-app notifications and alerts.
-Utilizes real SMTP dispatching via application settings with full TLS support.
+Notification tasks: account emails, alerts and run notifications over SMTP.
 """
 
-from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
-from uuid import UUID, uuid4
-import logging
 import asyncio
+import logging
 import smtplib
-from email.mime.text import MIMEText
+import ssl
 from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from html import escape
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote
+from uuid import UUID
 
 from celery import shared_task
-from sqlalchemy import select, and_, func
+from sqlalchemy import select
 
-from packages.database.core import async_session_scope
-from packages.database.models import (
-    User, WorkflowExecution, Workflow, AuditEvent, AuditEventType
-)
-from packages.database.models.erp.agent_runs import AgentRun
+from apps.worker.runtime import async_task, tenant_session
 from packages.config import get_settings
+from packages.database.models import AuditEvent, AuditEventType, User, Workflow, WorkflowExecution
+from packages.database.models.erp.agent_runs import AgentRun
 
 logger = logging.getLogger("worker.notifications")
 settings = get_settings()
@@ -32,36 +29,45 @@ def _dispatch_smtp_sync(
     recipient_email: str,
     subject: str,
     html_content: str,
-    text_content: Optional[str] = None
+    text_content: Optional[str] = None,
+    attachment_name: Optional[str] = None,
+    attachment_bytes: Optional[bytes] = None,
 ) -> bool:
-    """Dispatches email via standard SMTP server with TLS."""
-    try:
-        msg = MIMEMultipart("alternative")
-        msg["From"] = settings.email_from or "noreply@agenticplatform.com"
-        msg["To"] = recipient_email
-        msg["Subject"] = subject
-
-        # Plaintext fallback
-        plain_body = text_content or subject
-        msg.attach(MIMEText(plain_body, "plain", "utf-8"))
-        msg.attach(MIMEText(html_content, "html", "utf-8"))
-
-        if not settings.smtp_host:
-            logger.info(f"[SMTP Dev Mode] Email to {recipient_email} - Subject: '{subject}' (No SMTP host configured)")
-            return True
-
-        port = settings.smtp_port or 587
-        with smtplib.SMTP(settings.smtp_host, port, timeout=10) as server:
-            if port == 587:
-                server.starttls()
-            if settings.smtp_user and settings.smtp_password:
-                server.login(settings.smtp_user, settings.smtp_password)
-            server.sendmail(msg["From"], [recipient_email], msg.as_string())
-
-        logger.info(f"Successfully dispatched SMTP email to {recipient_email}")
+    """Send one email. Returns False when it was not sent."""
+    if not settings.smtp_host:
+        if settings.is_production:
+            logger.error("Email was not sent: SMTP_HOST is not configured")
+            return False
+        logger.info("[no SMTP_HOST] Email not sent. Subject: '%s'. Text: %s", subject, text_content)
         return True
-    except Exception as e:
-        logger.error(f"SMTP dispatch failed for {recipient_email}: {e}")
+
+    msg = MIMEMultipart("mixed" if attachment_bytes else "alternative")
+    msg["From"] = settings.email_from
+    msg["To"] = recipient_email
+    msg["Subject"] = " ".join(subject.split())
+    msg.attach(MIMEText(text_content or subject, "plain", "utf-8"))
+    msg.attach(MIMEText(html_content, "html", "utf-8"))
+    if attachment_bytes and attachment_name:
+        from email.mime.application import MIMEApplication
+        part = MIMEApplication(attachment_bytes, _subtype="pdf")
+        part.add_header("Content-Disposition", "attachment", filename=attachment_name)
+        msg.attach(part)
+
+    try:
+        context = ssl.create_default_context()
+        if settings.smtp_port == 465:
+            server = smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=10, context=context)
+        else:
+            server = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10)
+        with server:
+            if settings.smtp_port != 465 and (settings.smtp_user or server.ehlo()[0] and server.has_extn("starttls")):
+                server.starttls(context=context)
+            if settings.smtp_user:
+                server.login(settings.smtp_user, settings.smtp_password)
+            server.sendmail(settings.email_from, [recipient_email], msg.as_string())
+        return True
+    except (OSError, smtplib.SMTPException) as exc:
+        logger.error("Email '%s' was not sent: %s", msg["Subject"], type(exc).__name__)
         return False
 
 
@@ -71,216 +77,190 @@ async def send_email_async(
     html_content: str,
     text_content: Optional[str] = None
 ) -> bool:
-    """Asynchronous wrapper for SMTP sending."""
+    """Send one email without blocking the event loop."""
     return await asyncio.to_thread(_dispatch_smtp_sync, recipient_email, subject, html_content, text_content)
 
 
+def _page(title: str, paragraphs: List[str], button: Optional[str] = None, url: Optional[str] = None) -> str:
+    """HTML email. All arguments are plain text and are escaped here."""
+    body = "".join(
+        f'<p style="color: #475569; font-size: 15px; line-height: 1.6;">{escape(p)}</p>' for p in paragraphs
+    )
+    link = (
+        f'<div style="margin: 28px 0;"><a href="{escape(url, quote=True)}" style="background: #2563eb; color: #ffffff; '
+        f'padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: 600; display: inline-block;">'
+        f"{escape(button or 'Open')}</a></div>"
+        if url
+        else ""
+    )
+    return (
+        '<!DOCTYPE html><html><body style="font-family: -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, '
+        'sans-serif; background: #f8fafc; padding: 30px;"><div style="max-width: 540px; margin: 0 auto; '
+        'background: #ffffff; border-radius: 12px; padding: 32px; border: 1px solid #e2e8f0;">'
+        f'<h2 style="color: #0f172a; margin-top: 0;">{escape(title)}</h2>{body}{link}</div></body></html>'
+    )
+
+
+def _web_url(path: str, token: str) -> str:
+    return f"{settings.frontend_url.rstrip('/')}{path}?token={quote(token, safe='')}"
+
+
+def _send_link(email: str, subject: str, title: str, paragraphs: List[str], button: str, url: str) -> Dict[str, Any]:
+    sent = _dispatch_smtp_sync(
+        email, subject, _page(title, paragraphs, button, url), "\n\n".join([title, *paragraphs, url])
+    )
+    return {"status": "sent" if sent else "failed", "recipient": email}
+
+
 @shared_task(bind=True, name="notifications.send_verification_email")
-def send_verification_email_task(
-    self,
-    email: str,
-    verification_token: str,
-    user_name: str
-) -> Dict[str, Any]:
+def send_verification_email_task(self, email: str, verification_token: str, user_name: str) -> Dict[str, Any]:
     """Sends email verification link to newly registered user."""
-    verify_url = f"http://localhost:3000/verify?token={verification_token}"
-    subject = "Verify your Agentic ERP Account"
-    html = f"""
-    <!DOCTYPE html>
-    <html>
-    <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; padding: 30px;">
-        <div style="max-width: 540px; margin: 0 auto; background: #ffffff; border-radius: 12px; padding: 32px; border: 1px solid #e2e8f0;">
-            <h2 style="color: #0f172a; margin-top: 0;">Welcome to Agentic ERP, {user_name}!</h2>
-            <p style="color: #475569; font-size: 15px; line-height: 1.6;">Please confirm your email address to activate your enterprise workspace.</p>
-            <div style="margin: 28px 0;">
-                <a href="{verify_url}" style="background: #2563eb; color: #ffffff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: 600; display: inline-block;">Verify Email Address</a>
-            </div>
-            <p style="color: #94a3b8; font-size: 13px;">If you did not sign up for an account, please disregard this email.</p>
-        </div>
-    </body>
-    </html>
-    """
-    success = _dispatch_smtp_sync(email, subject, html)
-    return {"status": "sent" if success else "failed", "recipient": email}
+    return _send_link(
+        email,
+        "Verify your Agentic ERP account",
+        f"Welcome to Agentic ERP, {user_name}!",
+        [
+            "Please confirm your email address to activate your workspace.",
+            "If you did not sign up for an account, you can ignore this email.",
+        ],
+        "Verify email address",
+        _web_url("/verify", verification_token),
+    )
 
 
 @shared_task(bind=True, name="notifications.send_password_reset_email")
-def send_password_reset_email_task(
-    self,
-    email: str,
-    reset_token: str,
-    user_name: str
-) -> Dict[str, Any]:
+def send_password_reset_email_task(self, email: str, reset_token: str, user_name: str) -> Dict[str, Any]:
     """Sends password reset link to user."""
-    reset_url = f"http://localhost:3000/reset-password?token={reset_token}"
-    subject = "Reset your Agentic ERP Password"
-    html = f"""
-    <!DOCTYPE html>
-    <html>
-    <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; padding: 30px;">
-        <div style="max-width: 540px; margin: 0 auto; background: #ffffff; border-radius: 12px; padding: 32px; border: 1px solid #e2e8f0;">
-            <h2 style="color: #0f172a; margin-top: 0;">Password Reset Request</h2>
-            <p style="color: #475569; font-size: 15px; line-height: 1.6;">Hello {user_name}, we received a request to reset your password. Click the link below to set a new password:</p>
-            <div style="margin: 28px 0;">
-                <a href="{reset_url}" style="background: #2563eb; color: #ffffff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: 600; display: inline-block;">Reset Password</a>
-            </div>
-            <p style="color: #94a3b8; font-size: 13px;">This link will expire in 60 minutes. If you did not request this, please contact security immediately.</p>
-        </div>
-    </body>
-    </html>
-    """
-    success = _dispatch_smtp_sync(email, subject, html)
-    return {"status": "sent" if success else "failed", "recipient": email}
+    return _send_link(
+        email,
+        "Reset your Agentic ERP password",
+        "Password reset",
+        [
+            f"Hello {user_name}, we received a request to reset your password.",
+            "The link works for 60 minutes. If you did not request this, you can ignore this email.",
+        ],
+        "Reset password",
+        _web_url("/reset-password", reset_token),
+    )
 
 
-@shared_task(bind=True, name="notifications.send_alerts")
+@shared_task(bind=True, name="notifications.send_invitation_email")
+def send_invitation_email_task(
+    self, email: str, invite_token: str, user_name: str, organization_name: str
+) -> Dict[str, Any]:
+    """Sends an invited user the link to choose a password."""
+    return _send_link(
+        email,
+        f"You have been invited to {organization_name} on Agentic ERP",
+        f"Join {organization_name}",
+        [
+            f"Hello {user_name}, you have been invited to work with {organization_name} on Agentic ERP.",
+            "Choose a password to activate your account. The link works for 72 hours.",
+        ],
+        "Choose a password",
+        _web_url("/reset-password", invite_token),
+    )
+
+
+@async_task(bind=True, name="notifications.send_alerts")
 async def send_alerts_task(
     self,
+    organization_id: str,
     alert_type: str,
     recipient_ids: List[str],
     alert_data: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Send alerts to specified recipients asynchronously."""
-    start_time = datetime.now(timezone.utc)
-    notification_results = {
-        "status": "completed",
-        "alert_type": alert_type,
-        "recipients": len(recipient_ids),
-        "successful": 0,
-        "failed": 0,
-        "failures": [],
-    }
-
-    async with async_session_scope() as session:
+    """Email an alert to members of one organization and record it in the audit log."""
+    title = str(alert_data.get("title") or f"Alert: {alert_type}")
+    message = str(alert_data.get("message") or "An alert has been triggered")
+    sent, failures = 0, []
+    async with tenant_session(organization_id) as session:
+        users = {
+            user.id: user
+            for user in (
+                await session.execute(select(User).where(User.id.in_([UUID(r) for r in recipient_ids])))
+            ).scalars()
+        }
         for recipient_id in recipient_ids:
-            try:
-                user_res = await session.execute(select(User).where(User.id == UUID(recipient_id)))
-                user = user_res.scalar_one_or_none()
-
-                if not user:
-                    notification_results["failed"] += 1
-                    notification_results["failures"].append(f"User {recipient_id} not found")
-                    continue
-
-                audit_evt = AuditEvent(
-                    organization_id=getattr(user, "organization_id", None) or getattr(user, "tenant_id", None) or uuid4(),
+            user = users.get(UUID(recipient_id))
+            if user is None:
+                failures.append(f"User {recipient_id} not found")
+                continue
+            delivered = await send_email_async(user.email, title, _page(title, [message]), message)
+            if delivered:
+                sent += 1
+            else:
+                failures.append(f"Email to user {recipient_id} was not sent")
+            session.add(
+                AuditEvent(
+                    organization_id=UUID(organization_id),
                     user_id=user.id,
                     user_email=user.email,
                     event_type=AuditEventType.SECURITY_ALERT,
-                    event_name=alert_data.get("title", f"Alert: {alert_type}"),
-                    description=alert_data.get("message", "An alert has been triggered"),
-                    meta_data=alert_data
+                    event_name=title[:255],
+                    description=message,
+                    result="success" if delivered else "failure",
+                    meta_data=alert_data,
                 )
-                session.add(audit_evt)
-
-                # Send real email notification
-                title = alert_data.get("title", f"Alert: {alert_type}")
-                html_body = f"""
-                <html>
-                <body style="font-family: sans-serif; padding: 20px;">
-                    <h2>{title}</h2>
-                    <p>{alert_data.get("message", "An alert has been triggered")}</p>
-                    <pre style="background: #eee; padding: 10px;">{str(alert_data)}</pre>
-                </body>
-                </html>
-                """
-                await send_email_async(user.email, title, html_body)
-
-                notification_results["successful"] += 1
-            except Exception as e:
-                notification_results["failed"] += 1
-                notification_results["failures"].append(str(e))
-                logger.error(f"Error sending alert to {recipient_id}: {e}")
-
+            )
         await session.commit()
+    return {
+        "status": "completed" if not failures else ("partial" if sent else "failed"),
+        "alert_type": alert_type,
+        "recipients": len(recipient_ids),
+        "successful": sent,
+        "failed": len(failures),
+        "failures": failures,
+    }
 
-    notification_results["notification_time"] = (datetime.now(timezone.utc) - start_time).total_seconds()
-    return notification_results
 
-
-@shared_task(bind=True, name="notifications.send_workflow_notifications")
+@async_task(bind=True, name="notifications.send_workflow_notifications")
 async def send_workflow_notifications_task(
-    self,
-    workflow_execution_id: str
+    self, organization_id: str, workflow_execution_id: str
 ) -> Dict[str, Any]:
-    """Send workflow execution notifications asynchronously."""
-    async with async_session_scope() as session:
-        exec_res = await session.execute(
-            select(WorkflowExecution).where(WorkflowExecution.id == UUID(workflow_execution_id))
-        )
-        execution = exec_res.scalar_one_or_none()
-        if not execution:
-            raise ValueError(f"Workflow execution {workflow_execution_id} not found")
-
-        wf_res = await session.execute(select(Workflow).where(Workflow.id == execution.workflow_id))
-        workflow = wf_res.scalar_one_or_none()
-
-        user = None
-        exec_user_id = getattr(execution, "triggered_by_id", None) or getattr(execution, "user_id", None)
-        if exec_user_id:
-            user_res = await session.execute(select(User).where(User.id == exec_user_id))
-            user = user_res.scalar_one_or_none()
-
-        recipient = user.email if user else (settings.email_from or "admin@agenticplatform.com")
-        title = f"Workflow '{workflow.name if workflow else 'Automation'}' Status: {execution.status.upper()}"
-        message = f"Workflow execution {workflow_execution_id} completed with status {execution.status}."
-        exec_duration = getattr(execution, "duration_seconds", None) or getattr(execution, "execution_time", 0) or 0
-
-        html = f"""
-        <html>
-        <body style="font-family: sans-serif; padding: 20px;">
-            <h3>{title}</h3>
-            <p>{message}</p>
-            <p>Execution Time: {exec_duration:.2f}s</p>
-        </body>
-        </html>
-        """
-        success = await send_email_async(recipient, title, html)
-
-        return {
-            "status": "completed",
-            "workflow_execution_id": workflow_execution_id,
-            "recipient": recipient,
-            "email_sent": success
-        }
+    """Email the person who started a workflow about its result."""
+    async with tenant_session(organization_id) as session:
+        row = (
+            await session.execute(
+                select(WorkflowExecution, Workflow, User.email)
+                .join(Workflow, Workflow.id == WorkflowExecution.workflow_id)
+                .join(User, User.id == WorkflowExecution.triggered_by_id, isouter=True)
+                .where(
+                    WorkflowExecution.id == UUID(workflow_execution_id),
+                    Workflow.organization_id == UUID(organization_id),
+                )
+            )
+        ).first()
+    if row is None:
+        raise ValueError(f"Workflow execution {workflow_execution_id} not found")
+    execution, workflow, recipient = row
+    title = f"Workflow '{workflow.name}': {execution.status}"
+    lines = [f"Run {execution.id} ended with status {execution.status}."]
+    if execution.error_message:
+        lines.append(execution.error_message)
+    return await _notify(recipient, title, lines, {"workflow_execution_id": workflow_execution_id})
 
 
-@shared_task(bind=True, name="notifications.send_agent_notifications")
-async def send_agent_notifications_task(
-    self,
-    agent_execution_id: str
-) -> Dict[str, Any]:
-    """Send agent execution notifications asynchronously."""
-    async with async_session_scope() as session:
-        exec_res = await session.execute(
-            select(AgentRun).where(AgentRun.id == UUID(agent_execution_id))
-        )
-        run = exec_res.scalar_one_or_none()
+@async_task(bind=True, name="notifications.send_agent_notifications")
+async def send_agent_notifications_task(self, organization_id: str, agent_execution_id: str) -> Dict[str, Any]:
+    """Email the person who started an agent run about its result."""
+    async with tenant_session(organization_id) as session:
+        row = (
+            await session.execute(
+                select(AgentRun, User.email)
+                .join(User, User.id == AgentRun.user_id, isouter=True)
+                .where(AgentRun.id == UUID(agent_execution_id), AgentRun.organization_id == UUID(organization_id))
+            )
+        ).first()
+    if row is None:
+        raise ValueError(f"Agent run {agent_execution_id} not found")
+    run, recipient = row
+    lines = [f"Your request '{run.prompt[:500]}' ended with status {run.status}."]
+    return await _notify(recipient, f"Agent run: {run.status}", lines, {"agent_execution_id": agent_execution_id})
 
-        recipient = settings.email_from
-        if run and run.user_id:
-            user_res = await session.execute(select(User).where(User.id == run.user_id))
-            user = user_res.scalar_one_or_none()
-            if user:
-                recipient = user.email
 
-        title = f"Agent Run Notification: {run.graph_name if run else 'AI Specialist'}"
-        message = f"Agent prompt: '{run.prompt if run else ''}' finished with status: {run.status if run else 'completed'}."
-
-        html = f"""
-        <html>
-        <body style="font-family: sans-serif; padding: 20px;">
-            <h3>{title}</h3>
-            <p>{message}</p>
-            <p>Tokens Used: {run.token_input + run.token_output if run else 0}</p>
-        </body>
-        </html>
-        """
-        success = await send_email_async(recipient, title, html)
-
-        return {
-            "status": "completed",
-            "agent_execution_id": agent_execution_id,
-            "recipient": recipient,
-            "email_sent": success
-        }
+async def _notify(recipient: Optional[str], title: str, lines: List[str], reference: Dict[str, str]) -> Dict[str, Any]:
+    if not recipient:
+        return {"status": "skipped", "reason": "The run was not started by a user", **reference}
+    sent = await send_email_async(recipient, title, _page(title, lines), "\n".join(lines))
+    return {"status": "completed" if sent else "failed", "recipient": recipient, "email_sent": sent, **reference}

@@ -10,28 +10,26 @@ Builds the StateGraph with:
 
 import time
 from uuid import UUID
-from typing import Dict, Any, Optional
+from typing import Any, Collection, Dict, Optional
 
 from langgraph.graph import StateGraph, END
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import HumanMessage
 
+from packages.agents.assistant import run_assistant
+from packages.ai.litellm_gateway import llm_configured
 from packages.agents.graph.state import ERPAgentState
 from packages.agents.graph.agents.specialists import SupervisorAgent, SpecialistAgents
 from packages.database.core import AsyncSessionLocal
-from packages.database.models.erp.agent_runs import AgentRun, ToolExecution
-from packages.config.settings import settings
-
-
-class TokenBudgetExceededError(Exception):
-    """Raised when tenant exceeds monthly token allocation."""
-    pass
+from packages.database.tenant_context import set_tenant_context
+from packages.billing.plan_limits import PlanLimitEnforcer
+from packages.billing.usage import record_agent_run, track_llm_usage
 
 
 async def check_token_budget(organization_id: UUID) -> None:
-    """Enforces monthly token budget before agent execution."""
-    # Production: query usage metrics table for current billing period
-    # If usage > budget (e.g. 100k for free tier), raise TokenBudgetExceededError
-    pass
+    """Raise 402 when the plan's daily token budget is used up or the subscription is suspended."""
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        await PlanLimitEnforcer.check_token_budget(session, organization_id)
 
 
 def build_erp_graph():
@@ -75,18 +73,57 @@ def build_erp_graph():
 erp_graph = build_erp_graph()
 
 
+async def _run_with_model(
+    organization_id: UUID, user_id: UUID, user_role: str, prompt: str, session_id: Optional[str],
+    readable_departments: Optional[Collection[str]], agent: Optional[Any], start_time: float,
+) -> Dict[str, Any]:
+    name = agent.name if agent else "ERP Assistant"
+    with track_llm_usage() as usage:
+        try:
+            result = await run_assistant(
+                prompt, organization_id, user_id, user_role, readable_departments=readable_departments, agent=agent
+            )
+        except Exception:
+            await record_agent_run(
+                organization_id, user_id, "erp_assistant", prompt, None, usage,
+                int((time.time() - start_time) * 1000), status="failed", session_id=session_id,
+            )
+            raise
+    duration_ms = int((time.time() - start_time) * 1000)
+    await record_agent_run(
+        organization_id, user_id, "erp_assistant", prompt, result["output"], usage, duration_ms, session_id=session_id
+    )
+    return {
+        "response": result["output"],
+        "tokens_used": usage.total_tokens,
+        "cost_usd": usage.cost_usd,
+        "latency_ms": duration_ms,
+        "routed_to": name,
+        "tool_calls": result["tool_calls"],
+    }
+
+
 async def run_erp_agent(
     organization_id: UUID,
     user_id: UUID,
     user_role: str,
     prompt: str,
     session_id: Optional[str] = None,
+    readable_departments: Optional[Collection[str]] = None,
+    agent: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
-    Executes the LangGraph agent workflow with token budget check & audit logging.
+    Answer a request with a model that uses the ERP tools, within the token budget.
+
+    `agent` is the configured Agent to run; without it the general assistant answers. On a
+    server without a model key the keyword graph below gives fixed replies.
     """
     await check_token_budget(organization_id)
     start_time = time.time()
+    if llm_configured():
+        return await _run_with_model(
+            organization_id, user_id, user_role, prompt, session_id, readable_departments, agent, start_time
+        )
 
     initial_state: ERPAgentState = {
         "messages": [HumanMessage(content=prompt)],
@@ -108,37 +145,27 @@ async def run_erp_agent(
         graph_name="erp_multi_agent",
     )
 
-    result = await erp_graph.ainvoke(initial_state, config=graph_config)
+    with track_llm_usage() as usage:
+        try:
+            result = await erp_graph.ainvoke(initial_state, config=graph_config)
+        except Exception:
+            await record_agent_run(
+                organization_id, user_id, "erp_multi_agent", prompt, None, usage,
+                int((time.time() - start_time) * 1000), status="failed",
+            )
+            raise
     duration_ms = int((time.time() - start_time) * 1000)
 
     final_message = result["messages"][-1].content if result["messages"] else "No response generated."
-    tokens_used = result.get("total_tokens", 50)
-    cost = tokens_used * 0.000002
-
-    # Record AgentRun audit log in DB
-    try:
-        async with AsyncSessionLocal() as session:
-            agent_run = AgentRun(
-                organization_id=organization_id,
-                user_id=user_id,
-                graph_name="erp_multi_agent",
-                prompt=prompt,
-                status="completed",
-                response=final_message,
-                token_input=tokens_used // 2,
-                token_output=tokens_used // 2,
-                cost_usd=cost,
-                latency_ms=duration_ms,
-            )
-            session.add(agent_run)
-            await session.commit()
-    except Exception:
-        pass
+    await record_agent_run(
+        organization_id, user_id, "erp_multi_agent", prompt, final_message, usage, duration_ms
+    )
 
     return {
         "response": final_message,
-        "tokens_used": tokens_used,
-        "cost_usd": cost,
+        "tokens_used": usage.total_tokens,
+        "cost_usd": usage.cost_usd,
         "latency_ms": duration_ms,
         "routed_to": result.get("next_agent", "general_agent"),
+        "tool_calls": [],
     }

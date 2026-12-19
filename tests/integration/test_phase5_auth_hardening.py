@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, Asyn
 from sqlalchemy import select, update
 
 from apps.api.main import app
-from tests.conftest import ASYNC_TEST_DB_URL
+from tests.conftest import member_token, ASYNC_TEST_DB_URL
 from packages.auth.tokens import create_access_token, TokenBlacklist, decode_token
 from packages.database.models import Organization, User
 from packages.database.tenant_context import set_tenant_context
@@ -58,7 +58,7 @@ async def test_user_deactivation_invalidates_access_token():
         session.add_all([org, user])
         await session.commit()
 
-    token = create_access_token(user_id=user_id, org_id=org_id, role="viewer", email=user.email)
+    token = await member_token(user_id=user_id, org_id=org_id, role="viewer", email=user.email)
     headers = {"Authorization": f"Bearer {token}"}
 
     transport = ASGITransport(app=app)
@@ -107,7 +107,7 @@ async def test_token_revocation_blacklist():
         await session.commit()
 
     jti = f"revoked-jti-{uuid4().hex}"
-    token = create_access_token(user_id=user_id, org_id=org_id, role="viewer", email=user.email, jti=jti)
+    token = await member_token(user_id=user_id, org_id=org_id, role="viewer", email=user.email, jti=jti)
     headers = {"Authorization": f"Bearer {token}"}
 
     transport = ASGITransport(app=app)

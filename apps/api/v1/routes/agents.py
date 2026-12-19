@@ -1,19 +1,28 @@
 """Agent routes with RBAC and tenant isolation."""
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, func
-from typing import List, Optional, Dict, Any
+from sqlalchemy import delete, func, select, update
+from typing import List, Optional
 from uuid import UUID
 from datetime import datetime, timezone
 
-from packages.database.models import Agent, AgentTool, ActionExecutionLog, User
-from packages.database.tenant_context import TenantDB
-from packages.auth.dependencies import CurrentUser, require_min_role
+from packages.agents.base import AgentUnavailableError, BaseAgent
+from packages.billing.plan_limits import PlanLimitEnforcer
+from packages.billing.usage import LLMUsage, record_agent_run
+from packages.database.models import (
+    Agent, AgentExecution, AgentExecutionStatus, AgentStatus, AgentTool, AgentType,
+    AuditEvent, AuditEventType, BusinessUnit, Tool, Workspace
+)
+from packages.erp.validation import require_in_tenant
+from packages.database.models.tool import ToolCategory, ToolPermissionLevel, ToolStatus
+from packages.tools.erp_tools import ERP_TOOL_SCHEMAS, READ_TOOLS, WRITE_TOOLS, AgentToolLayer
+from packages.database.tenant_context import TenantDB, get_tenant_db
+from packages.auth.dependencies import CurrentUser, UserTokenPayload, get_current_user, require_min_role
 from ..schemas.agent import (
     AgentCreate, AgentUpdate, AgentResponse,
     AgentCreateResponse, AgentExecutionCreate, AgentExecutionResponse,
-    ToolCreate, ToolResponse
+    AgentToolPermission, AgentToolsUpdate,
 )
 from ..schemas.base import PaginatedResponse
 
@@ -26,22 +35,22 @@ def _utc_now():
 
 @router.get("", response_model=PaginatedResponse[AgentResponse])
 async def list_agents(
-    page: int = 1,
-    page_size: int = 20,
-    workspace_id: Optional[str] = None,
-    business_unit_id: Optional[str] = None,
-    type: Optional[str] = None,
-    status: Optional[str] = None,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    workspace_id: Optional[UUID] = None,
+    business_unit_id: Optional[UUID] = None,
+    type: Optional[AgentType] = None,
+    status: Optional[AgentStatus] = None,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """List agents for current tenant organization."""
     query = select(Agent).where(Agent.organization_id == current_user.organization_id)
 
     if workspace_id:
-        query = query.where(Agent.workspace_id == UUID(workspace_id))
+        query = query.where(Agent.workspace_id == workspace_id)
     if business_unit_id:
-        query = query.where(Agent.business_unit_id == UUID(business_unit_id))
+        query = query.where(Agent.business_unit_id == business_unit_id)
     if type:
         query = query.where(Agent.type == type)
     if status:
@@ -49,9 +58,9 @@ async def list_agents(
 
     count_query = select(func.count(Agent.id)).where(Agent.organization_id == current_user.organization_id)
     if workspace_id:
-        count_query = count_query.where(Agent.workspace_id == UUID(workspace_id))
+        count_query = count_query.where(Agent.workspace_id == workspace_id)
     if business_unit_id:
-        count_query = count_query.where(Agent.business_unit_id == UUID(business_unit_id))
+        count_query = count_query.where(Agent.business_unit_id == business_unit_id)
     if type:
         count_query = count_query.where(Agent.type == type)
     if status:
@@ -61,7 +70,7 @@ async def list_agents(
     total = total_result.scalar() or 0
 
     offset = (page - 1) * page_size
-    query = query.offset(offset).limit(page_size)
+    query = query.order_by(Agent.name, Agent.id).offset(offset).limit(page_size)
 
     result = await db.execute(query)
     agents = result.scalars().all()
@@ -77,8 +86,8 @@ async def list_agents(
 
 @router.get("/types", response_model=List[str])
 async def list_agent_types(
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """List all agent types for current organization."""
     result = await db.execute(
@@ -91,8 +100,8 @@ async def list_agent_types(
 @router.get("/{agent_id}", response_model=AgentResponse)
 async def get_agent(
     agent_id: str,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get agent by ID within current tenant organization."""
     try:
@@ -120,8 +129,8 @@ async def get_agent(
 @router.post("", response_model=AgentCreateResponse, status_code=status.HTTP_201_CREATED)
 async def create_agent(
     agent_data: AgentCreate,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Create a new agent (manager or above)."""
     # Enforce organization_id from current tenant
@@ -140,6 +149,11 @@ async def create_agent(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Agent with this name/slug already exists"
         )
+
+    if agent_data.workspace_id:
+        await require_in_tenant(db, Workspace, org_id, [agent_data.workspace_id], "Workspace")
+    if agent_data.business_unit_id:
+        await require_in_tenant(db, BusinessUnit, org_id, [agent_data.business_unit_id], "Business unit")
 
     agent = Agent(
         name=agent_data.name,
@@ -176,8 +190,8 @@ async def create_agent(
 async def update_agent(
     agent_id: str,
     agent_data: AgentUpdate,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Update agent (manager or above)."""
     try:
@@ -205,6 +219,8 @@ async def update_agent(
 
     for field, value in update_data.items():
         setattr(agent, field, value)
+    if "status" in update_data:
+        agent.is_active = agent.status == AgentStatus.ACTIVE
 
     agent.updated_at = _utc_now()
 
@@ -214,11 +230,102 @@ async def update_agent(
     return agent
 
 
+async def _tenant_agent(db: AsyncSession, agent_id: UUID, organization_id: UUID) -> Agent:
+    agent = (
+        await db.execute(select(Agent).where(Agent.id == agent_id, Agent.organization_id == organization_id))
+    ).scalar_one_or_none()
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return agent
+
+
+async def _agent_tools(organization_id: UUID, agent_id: UUID) -> List[AgentToolPermission]:
+    """Every built-in tool, and whether this agent may use it."""
+    allowed = await AgentToolLayer(organization_id, agent_id=agent_id).allowed_tools()
+    return [
+        AgentToolPermission(
+            name=schema["function"]["name"],
+            description=schema["function"]["description"],
+            changes_data=schema["function"]["name"] in WRITE_TOOLS,
+            allowed=schema["function"]["name"] in allowed,
+        )
+        for schema in ERP_TOOL_SCHEMAS
+    ]
+
+
+@router.get("/{agent_id}/tools", response_model=List[AgentToolPermission])
+async def get_agent_tools(agent_id: UUID, db: TenantDB, current_user: CurrentUser):
+    """The tools this agent may use. Until tools are assigned, an agent may only read."""
+    await _tenant_agent(db, agent_id, current_user.org_id)
+    return await _agent_tools(current_user.org_id, agent_id)
+
+
+@router.put("/{agent_id}/tools", response_model=List[AgentToolPermission])
+async def set_agent_tools(
+    agent_id: UUID,
+    body: AgentToolsUpdate,
+    db: TenantDB,
+    current_user: UserTokenPayload = Depends(require_min_role("admin")),
+):
+    """
+    Replace the tools this agent may use (admin or above).
+
+    Tools that change data only let the agent propose the change; a person still approves it.
+    A tool that was disabled or limited to reading under /tools stays so for every agent.
+    """
+    agent = await _tenant_agent(db, agent_id, current_user.org_id)
+    wanted = set(body.tools)
+    unknown = wanted - READ_TOOLS - WRITE_TOOLS
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown tools: {', '.join(sorted(unknown))}")
+
+    existing = {
+        tool.slug: tool
+        for tool in (await db.execute(select(Tool).where(Tool.organization_id == current_user.org_id))).scalars()
+    }
+    await db.execute(delete(AgentTool).where(AgentTool.agent_id == agent.id))
+    for schema in ERP_TOOL_SCHEMAS:
+        slug = schema["function"]["name"]
+        tool = existing.get(slug)
+        if tool is None:
+            tool = Tool(
+                organization_id=current_user.org_id,
+                name=slug.replace("_", " ").capitalize(),
+                slug=slug,
+                description=schema["function"]["description"],
+                category=ToolCategory.ERP,
+                implementation_type="internal",
+                permission_level=ToolPermissionLevel.WRITE if slug in WRITE_TOOLS else ToolPermissionLevel.READ,
+                requires_approval=slug in WRITE_TOOLS,
+                status=ToolStatus.ACTIVE,
+                is_active=True,
+                created_by_id=current_user.user_id,
+            )
+            db.add(tool)
+            await db.flush()
+        # Tools that are not allowed are stored too: an agent without any rows gets the read tools
+        db.add(AgentTool(agent_id=agent.id, tool_id=tool.id, enabled=slug in wanted))
+    db.add(
+        AuditEvent(
+            organization_id=current_user.org_id,
+            user_id=current_user.user_id,
+            user_email=current_user.email,
+            user_role=current_user.role,
+            event_type=AuditEventType.AGENT_UPDATE,
+            event_name="Agent permissions changed",
+            description=f"{agent.name}: {', '.join(sorted(wanted)) or 'no tools'}",
+            result="success",
+        )
+    )
+    await db.commit()
+    return await _agent_tools(current_user.org_id, agent_id)
+
+
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_agent(
     agent_id: str,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Delete agent (manager or above)."""
     try:
@@ -250,8 +357,8 @@ async def delete_agent(
 async def execute_agent(
     agent_id: str,
     execution_data: AgentExecutionCreate,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(require_min_role("manager"))
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(require_min_role("manager"))
 ):
     """Execute agent (manager or above)."""
     try:
@@ -273,65 +380,92 @@ async def execute_agent(
             detail="Agent not found"
         )
 
-    execution = ActionExecutionLog(
-        organization_id=current_user.organization_id,
+    if agent.status in (AgentStatus.PAUSED, AgentStatus.ARCHIVED):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Agent is {agent.status.value}")
+
+    org_id = current_user.organization_id
+    await PlanLimitEnforcer.check_token_budget(db, org_id)
+
+    execution = AgentExecution(
         agent_id=agent_uuid,
         user_id=current_user.id,
-        status="running",
+        status=AgentExecutionStatus.RUNNING,
         prompt=execution_data.prompt,
+        prompt_model=agent.model_name,
         parameters=execution_data.parameters,
         context=execution_data.context,
-        started_at=_utc_now()
+        started_at=_utc_now(),
     )
-
     db.add(execution)
     await db.commit()
-    await db.refresh(execution)
 
-    from packages.agents.base import BaseAgent
-    from packages.tools.erp_tools import AgentToolLayer
-
-    agent_runner = BaseAgent(
+    runner = BaseAgent(
         name=agent.name,
         role=agent.description or agent.name,
         system_prompt=agent.system_prompt,
         model_name=agent.model_name,
-        temperature=agent.model_temperature or 0.0
+        temperature=agent.model_temperature,
+        max_tokens=agent.model_max_tokens,
+        max_iterations=agent.max_execution_steps or 5,
     )
-    tool_layer = AgentToolLayer(agent_id=str(agent.id), db_session=db)
-
+    tools = AgentToolLayer(
+        org_id, user_id=current_user.id, agent_id=agent_uuid, readable_departments=current_user.readable_departments
+    )
+    usage = LLMUsage()
     try:
-        res = await agent_runner.execute_task(
-            prompt=execution_data.prompt,
-            context=execution_data.context,
-            tool_layer=tool_layer
-        )
-        execution.status = "completed"
-        execution.output = res.get("output", "Task completed.")
-        execution.output_tokens = res.get("tokens_used", 150)
-        execution.execution_steps = res.get("tool_calls", [])
-    except Exception as e:
-        execution.status = "failed"
-        execution.error_message = str(e)
-        execution.output = f"Execution failed: {e}"
+        result = await runner.execute_task(execution_data.prompt, tools, context=execution_data.context)
+        usage = result["usage"] or usage
+        blocked = result["status"] == "blocked"
+        execution.status = AgentExecutionStatus.FAILED if blocked else AgentExecutionStatus.COMPLETED
+        execution.output = None if blocked else result["output"]
+        execution.error_message = result["output"] if blocked else None
+        execution.execution_steps = result["tool_calls"]
+        execution.tools_used = sorted({call["tool"] for call in result["tool_calls"]})
+    except AgentUnavailableError as exc:
+        usage = getattr(exc, "usage", usage)
+        execution.status = AgentExecutionStatus.FAILED
+        execution.error_message = str(exc)
 
+    execution.prompt_tokens = usage.input_tokens
+    execution.output_tokens = usage.output_tokens
     execution.completed_at = _utc_now()
-    execution.duration_seconds = max(1, int((execution.completed_at - execution.started_at).total_seconds()))
+    elapsed = (execution.completed_at - execution.started_at).total_seconds()
+    execution.duration_seconds = round(elapsed)
+    succeeded = execution.status == AgentExecutionStatus.COMPLETED
 
+    # Counters are updated in SQL so parallel runs do not overwrite each other
+    await db.execute(
+        update(Agent)
+        .where(Agent.id == agent_uuid)
+        .values(
+            total_executions=Agent.total_executions + 1,
+            successful_executions=Agent.successful_executions + int(succeeded),
+            failed_executions=Agent.failed_executions + int(not succeeded),
+            success_rate=(Agent.successful_executions + int(succeeded)) * 1.0 / (Agent.total_executions + 1),
+            average_latency_seconds=(Agent.average_latency_seconds * Agent.total_executions + elapsed)
+            / (Agent.total_executions + 1),
+            total_tokens_used=Agent.total_tokens_used + usage.total_tokens,
+            total_cost=Agent.total_cost + usage.cost_usd,
+        )
+        .execution_options(synchronize_session=False)
+    )
     await db.commit()
     await db.refresh(execution)
-
+    await record_agent_run(
+        org_id, current_user.id, f"agent:{agent.slug}", execution_data.prompt, execution.output, usage,
+        int(elapsed * 1000), status=execution.status.value,
+    )
     return execution
 
 
 @router.get("/{agent_id}/executions", response_model=PaginatedResponse[AgentExecutionResponse])
 async def list_agent_executions(
     agent_id: str,
-    page: int = 1,
-    page_size: int = 20,
-    status: Optional[str] = None,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    status: Optional[AgentExecutionStatus] = None,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """List agent executions."""
     try:
@@ -346,26 +480,22 @@ async def list_agent_executions(
     if not agent_res.scalar_one_or_none():
         raise HTTPException(status_code=404, detail="Agent not found")
 
-    query = select(ActionExecutionLog).where(
-        ActionExecutionLog.agent_id == agent_uuid,
-        ActionExecutionLog.organization_id == current_user.organization_id
-    )
+    query = select(AgentExecution).where(
+        AgentExecution.agent_id == agent_uuid)
 
     if status:
-        query = query.where(ActionExecutionLog.status == status)
+        query = query.where(AgentExecution.status == status)
 
-    count_query = select(func.count(ActionExecutionLog.id)).where(
-        ActionExecutionLog.agent_id == agent_uuid,
-        ActionExecutionLog.organization_id == current_user.organization_id
-    )
+    count_query = select(func.count(AgentExecution.id)).where(
+        AgentExecution.agent_id == agent_uuid)
     if status:
-        count_query = count_query.where(ActionExecutionLog.status == status)
+        count_query = count_query.where(AgentExecution.status == status)
 
     total_result = await db.execute(count_query)
     total = total_result.scalar() or 0
 
     offset = (page - 1) * page_size
-    query = query.offset(offset).limit(page_size)
+    query = query.order_by(AgentExecution.started_at.desc(), AgentExecution.id).offset(offset).limit(page_size)
 
     result = await db.execute(query)
     executions = result.scalars().all()

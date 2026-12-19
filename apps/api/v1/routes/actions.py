@@ -8,6 +8,7 @@ from uuid import UUID
 from datetime import datetime, timezone
 
 from packages.database.tenant_context import TenantDB
+from packages.agents.approval_service import evaluate_action_amount
 from packages.auth.dependencies import CurrentUser, UserTokenPayload, require_min_role
 from packages.database.models import (
     Action, Approval, User, Agent, AuditEvent, AuditEventType, ActionStatus, ActionType
@@ -52,7 +53,7 @@ async def get_approvals_queue(
             "id": str(action.id),
             "title": action.name,
             "subtitle": action.description or f"Action proposed by {agent.name if agent else 'Autonomous Agent'}",
-            "amount": f"${amount_val:,.2f}" if amount_val > 0 else "$1,000.00+",
+            "amount": f"${amount_val:,.2f}",
             "status": status_str,
             "raw_status": raw_status,
             "agent": agent.name if agent else "Autonomous Agent",
@@ -184,13 +185,6 @@ async def reject_action(
     )
     return {"ok": True, **result}
 
-    return {
-        "ok": True,
-        "message": f"Action '{action.name}' rejected.",
-        "action_id": str(action.id),
-        "status": "rejected"
-    }
-
 
 @router.put("/{action_id}")
 async def update_action(
@@ -209,25 +203,53 @@ async def update_action(
         select(Action).where(
             Action.id == action_uuid,
             Action.organization_id == current_user.org_id
-        )
+        ).with_for_update()
     )
     action = result.scalar_one_or_none()
     if not action:
         raise HTTPException(status_code=404, detail="Action not found")
+    if action.status not in (ActionStatus.PROPOSED, ActionStatus.APPROVAL_REQUIRED):
+        raise HTTPException(status_code=409, detail="Only an action that is still awaiting approval can be changed.")
 
-    if "name" in payload:
-        action.name = payload["name"]
+    # "name" selects what is executed, so it is fixed once the action has been proposed.
+    if payload.get("name", action.name) != action.name:
+        raise HTTPException(status_code=400, detail="The type of an action cannot be changed.")
     if "description" in payload:
         action.description = payload["description"]
+
+    data = None
     if "action_data" in payload:
-        action.action_data = payload["action_data"]
+        if not isinstance(payload["action_data"], dict):
+            raise HTTPException(status_code=400, detail="action_data must be an object")
+        data = dict(payload["action_data"])
     elif "amount" in payload:
         data = dict(action.action_data or {})
-        try:
-            data["amount"] = float(str(payload["amount"]).replace("$", "").replace(",", ""))
-        except ValueError:
-            pass
+        data["amount"] = str(payload["amount"]).replace("$", "").replace(",", "")
+
+    if data is not None:
+        amount = await evaluate_action_amount(db, current_user.org_id, action.name, data)
+        data["amount"] = float(amount)
         action.action_data = data
+        action.estimated_cost = float(amount)
+        # Approvals were given for the previous content. Whoever edits the content becomes
+        # its requester, and so cannot approve it.
+        await db.execute(
+            update(Approval)
+            .where(Approval.action_id == action.id, Approval.status == "approved")
+            .values(status="revoked")
+        )
+        action.requested_by_id = current_user.user_id
+        db.add(AuditEvent(
+            organization_id=current_user.org_id,
+            user_id=current_user.user_id,
+            user_email=current_user.email,
+            user_role=current_user.role,
+            action_id=action.id,
+            event_type=AuditEventType.ACTION_UPDATE,
+            event_name=f"Action Changed: {action.name}",
+            description=f"Content changed; earlier approvals revoked. Impact: ${amount:,.2f}",
+            result="success",
+        ))
 
     action.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     await db.commit()
@@ -237,4 +259,4 @@ async def update_action(
         "ok": True,
         "action_id": str(action.id),
         "action": action
-    }
+    }

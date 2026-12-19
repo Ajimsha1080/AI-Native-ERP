@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
-import { apiClient } from "../lib/api-client";
+import { apiClient, getCsrfToken } from "../lib/api-client";
 
 interface ChatMsg {
   role: "user" | "assistant";
@@ -20,6 +20,7 @@ interface ChatMsg {
 
 export default function ChatWidget() {
   const [isOpen, setIsOpen] = useState(false);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState<ChatMsg[]>([
@@ -33,7 +34,7 @@ export default function ChatWidget() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const playTTS = (text: string, idx: number) => {
+  const playTTS = async (text: string, idx: number) => {
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current = null;
@@ -45,13 +46,64 @@ export default function ChatWidget() {
 
     setPlayingIdx(idx);
     const cleanText = text.replace(/\[\^[0-9]+\]/g, "").slice(0, 400);
-    const audioUrl = `/api/v1/tts/speak?text=${encodeURIComponent(cleanText)}`;
-    const audio = new Audio(audioUrl);
-    audioRef.current = audio;
-    audio.play().catch(() => setPlayingIdx(null));
-    audio.onended = () => setPlayingIdx(null);
-    audio.onerror = () => setPlayingIdx(null);
+    try {
+      const csrf = getCsrfToken();
+      const res = await fetch("/api/v1/tts/speak", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(csrf ? { "X-CSRF-Token": csrf } : {}),
+        },
+        body: JSON.stringify({ text: cleanText }),
+      });
+      if (!res.ok) {
+        setPlayingIdx(null);
+        return;
+      }
+      const blob = await res.blob();
+      const audioUrl = URL.createObjectURL(blob);
+      const audio = new Audio(audioUrl);
+      audioRef.current = audio;
+      const cleanup = () => {
+        URL.revokeObjectURL(audioUrl);
+        setPlayingIdx(null);
+      };
+      audio.onended = cleanup;
+      audio.onerror = cleanup;
+      audio.play().catch(cleanup);
+    } catch {
+      setPlayingIdx(null);
+    }
   };
+
+  useEffect(() => {
+    if (!isOpen || historyLoaded) return;
+    let cancelled = false;
+    setHistoryLoaded(true);
+    apiClient
+      .get("/api/v1/chat/history?session_id=global-copilot-widget")
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.messages && Array.isArray(res.messages) && res.messages.length > 0) {
+          setMessages(res.messages);
+        }
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content: err?.message || "Failed to load chat history.",
+            branch: "error",
+          },
+        ]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, historyLoaded]);
 
   useEffect(() => {
     if (isOpen) {
@@ -91,7 +143,7 @@ export default function ChatWidget() {
         ...prev,
         {
           role: "assistant",
-          content: "⚠️ Error communicating with the 6-Layer Agent & RAG Runtime. Please check backend service status.",
+          content: err?.message || "Failed to send message.",
           branch: "error"
         }
       ]);

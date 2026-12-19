@@ -66,6 +66,8 @@ class Account(SoftDeleteMixin, Base):
     )
     currency = Column(String(3), nullable=False, default="USD")
     is_active = Column(Boolean, nullable=False, default=True)
+    # Set on the accounts that automatic postings use (see packages.erp.ledger)
+    system_role = Column(String(30), nullable=True)
 
     parent_id = Column(
         PG_UUID(as_uuid=True),
@@ -82,6 +84,7 @@ class Account(SoftDeleteMixin, Base):
         UniqueConstraint("organization_id", "code", name="uix_account_org_code"),
         Index("ix_account_organization", "organization_id"),
         Index("ix_account_type", "account_type"),
+        Index("uix_account_system_role", "organization_id", "system_role", "currency", unique=True),
     )
 
 
@@ -112,6 +115,9 @@ class JournalEntry(Base):
         default=EntryStatus.DRAFT,
     )
     created_by_id = Column(PG_UUID(as_uuid=True), nullable=True)
+    reversal_of_id = Column(
+        PG_UUID(as_uuid=True), ForeignKey("journal_entries.id", ondelete="RESTRICT"), nullable=True
+    )
 
     # Relationships
     lines = relationship("JournalLine", back_populates="entry", cascade="all, delete-orphan")
@@ -120,6 +126,8 @@ class JournalEntry(Base):
         Index("ix_journal_entry_organization", "organization_id"),
         Index("ix_journal_entry_date", "entry_date"),
         Index("ix_journal_entry_status", "status"),
+        # An entry can be reversed only once
+        Index("uix_journal_entry_reversal", "reversal_of_id", unique=True),
     )
 
 

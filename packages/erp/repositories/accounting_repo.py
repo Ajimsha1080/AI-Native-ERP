@@ -14,10 +14,14 @@ from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from packages.database.models.erp.accounting import (
     Account, JournalEntry, JournalLine, AccountType, EntryStatus
 )
+
+from packages.erp import ledger
+from packages.erp.validation import ErpValidationError, require_in_tenant, to_amount
 
 
 class JournalImbalanceError(Exception):
@@ -117,6 +121,22 @@ class AccountingRepository:
         Returns:
             New JournalEntry in DRAFT status.
         """
+        if len(lines) < 2:
+            raise ErpValidationError("A journal entry needs at least two lines.")
+        await ledger.require_open_period(self._session, organization_id, entry_date)
+        for line_data in lines:
+            debit = to_amount(line_data.get("debit") or 0, "Debit", allow_zero=True)
+            credit = to_amount(line_data.get("credit") or 0, "Credit", allow_zero=True)
+            if (debit > 0) == (credit > 0):
+                raise ErpValidationError("Each journal line needs either a debit or a credit, not both.")
+        await require_in_tenant(
+            self._session, Account, organization_id, [l["account_id"] for l in lines], "Account"
+        )
+        currencies = await self._session.execute(
+            select(Account.currency).where(Account.id.in_([l["account_id"] for l in lines])).distinct()
+        )
+        if len(currencies.all()) > 1:
+            raise ErpValidationError("All accounts of one journal entry must have the same currency.")
         entry = JournalEntry(
             organization_id=organization_id,
             entry_date=entry_date,
@@ -133,8 +153,8 @@ class AccountingRepository:
                 organization_id=organization_id,
                 entry_id=entry.id,
                 account_id=line_data["account_id"],
-                debit=line_data.get("debit", Decimal("0")),
-                credit=line_data.get("credit", Decimal("0")),
+                debit=line_data.get("debit") or Decimal("0"),
+                credit=line_data.get("credit") or Decimal("0"),
                 description=line_data.get("description"),
             )
             self._session.add(line)
@@ -150,11 +170,11 @@ class AccountingRepository:
 
     async def get_journal_entry_with_lines(self, entry_id: UUID) -> Optional[JournalEntry]:
         """Load entry with all lines eagerly."""
-        from sqlalchemy.orm import selectinload
         result = await self._session.execute(
             select(JournalEntry)
             .options(selectinload(JournalEntry.lines))
             .where(JournalEntry.id == entry_id)
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
 
@@ -169,6 +189,7 @@ class AccountingRepository:
             JournalImbalanceError: If sum(debit) != sum(credit).
             ValueError: If the entry is already posted or voided.
         """
+        await self._session.execute(select(JournalEntry.id).where(JournalEntry.id == entry_id).with_for_update())
         entry = await self.get_journal_entry_with_lines(entry_id)
         if entry is None:
             raise ValueError(f"Journal entry {entry_id} not found")
@@ -181,6 +202,7 @@ class AccountingRepository:
         if total_debit != total_credit:
             raise JournalImbalanceError(entry_id, total_debit, total_credit)
 
+        await ledger.require_open_period(self._session, entry.organization_id, entry.entry_date)
         entry.status = EntryStatus.POSTED
         await self._session.flush()
         return entry
@@ -192,7 +214,7 @@ class AccountingRepository:
         page: int = 1,
         page_size: int = 20,
     ) -> list[JournalEntry]:
-        q = select(JournalEntry).where(JournalEntry.organization_id == organization_id)
+        q = select(JournalEntry).options(selectinload(JournalEntry.lines)).where(JournalEntry.organization_id == organization_id)
         if status:
             q = q.where(JournalEntry.status == status)
         q = q.order_by(JournalEntry.entry_date.desc()).offset((page - 1) * page_size).limit(page_size)

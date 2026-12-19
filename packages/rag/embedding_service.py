@@ -11,6 +11,10 @@ from packages.config.settings import settings
 
 logger = logging.getLogger("rag.embedding_service")
 
+# One request may hold a limited number of texts and tokens (OpenAI: 2,048 and 300,000).
+# A chunk has about 500 words, so this stays well below both.
+BATCH_SIZE = 100
+
 
 class EmbeddingServiceError(Exception):
     """Raised when the embedding provider fails or configuration is missing."""
@@ -29,8 +33,12 @@ class EmbeddingService:
         Calls external embedding provider with exponential backoff retry.
         Fails loudly if provider fails or API keys are missing.
         """
-        api_key = getattr(settings, "openai_api_key", None)
-        if not api_key or not api_key.startswith("sk-"):
+        from packages.ai.litellm_gateway import api_key_for, provider_of
+        from packages.billing.usage import add_llm_response
+
+        provider = provider_of(self.model)
+        api_key = api_key_for(self.model)
+        if provider and not api_key:
             raise EmbeddingServiceError(
                 f"No valid OpenAI/Embedding API key configured for model '{self.model}'. "
                 "Deterministic and hash-based embedding fallbacks have been removed for production security."
@@ -40,13 +48,22 @@ class EmbeddingService:
         backoff = 0.5
         for attempt in range(1, max_retries + 1):
             try:
-                from openai import OpenAI
-                client = OpenAI(api_key=api_key)
-                res = client.embeddings.create(
-                    input=texts,
-                    model=self.model
-                )
-                embeddings = [item.embedding for item in res.data]
+                if provider == "openai":
+                    from openai import OpenAI
+
+                    client = OpenAI(api_key=api_key)
+                    res = client.embeddings.create(input=texts, model=self.model.removeprefix("openai/"))
+                    embeddings = [item.embedding for item in res.data]
+                else:
+                    import litellm
+
+                    res = litellm.embedding(
+                        model=self.model, input=texts, dimensions=self.dimension, api_key=api_key or None
+                    )
+                    embeddings = [item["embedding"] for item in res.data]
+                add_llm_response(res)
+                if len(embeddings) != len(texts):
+                    raise EmbeddingServiceError(f"Provider returned {len(embeddings)} vectors for {len(texts)} texts.")
                 for emb in embeddings:
                     if len(emb) != self.dimension:
                         raise EmbeddingServiceError(
@@ -80,7 +97,10 @@ class EmbeddingService:
         """Batch embedding of documents. Fails loudly on error."""
         if not texts:
             return []
-        return self._call_provider_with_retry(texts)
+        vectors: List[List[float]] = []
+        for start in range(0, len(texts), BATCH_SIZE):
+            vectors.extend(self._call_provider_with_retry(texts[start:start + BATCH_SIZE]))
+        return vectors
 
     def embed_query(self, query: str) -> List[float]:
         """Embed query string. Fails loudly on error."""

@@ -2,8 +2,8 @@
 Pydantic v2 schemas for authentication endpoints.
 """
 
-from typing import Optional
-from pydantic import BaseModel, EmailStr, field_validator
+from typing import List, Optional
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 class RegisterRequest(BaseModel):
@@ -39,6 +39,30 @@ class LoginRequest(BaseModel):
     """POST /auth/login request body."""
     email: EmailStr
     password: str
+    otp: Optional[str] = Field(None, max_length=32, description="Authenticator or recovery code, if enabled")
+
+
+class PasswordConfirmation(BaseModel):
+    password: str
+
+
+class MfaSetupResponse(BaseModel):
+    secret: str
+    uri: str
+
+
+class MfaCode(BaseModel):
+    code: str = Field(..., max_length=32)
+
+
+class MfaEnabledResponse(BaseModel):
+    """The recovery codes are shown only once."""
+
+    recovery_codes: List[str]
+
+
+class MfaDisableRequest(PasswordConfirmation, MfaCode):
+    pass
 
 
 class TokenResponse(BaseModel):
@@ -96,6 +120,7 @@ class UserMeResponse(BaseModel):
     organization_id: str
     organization_name: Optional[str] = None
     is_verified: bool = False
+    mfa_enabled: bool = False
 
 
 class LogoutRequest(BaseModel):

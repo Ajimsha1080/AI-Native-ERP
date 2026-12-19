@@ -138,6 +138,36 @@ resource "aws_iam_role" "ecs_task_role" {
 # 3. ECS TASK DEFINITIONS (Fargate)
 # ------------------------------------------------------------------------------
 
+# Every key below must exist in the app-secrets secret, or the tasks do not start.
+# Set keys that are not used (a model provider, for example) to an empty string.
+# MIGRATION_DATABASE_URL names the owner of the database, DATABASE_URL the restricted
+# app_user, whose password is APP_DB_PASSWORD.
+locals {
+  backend_environment = [
+    { name = "ENVIRONMENT", value = var.environment },
+    { name = "LOG_LEVEL", value = "INFO" },
+    { name = "STRUCTLOG_FORMAT", value = "json" },
+    { name = "FRONTEND_URL", value = "https://${var.domain_name}" },
+    { name = "CORS_ORIGINS", value = "https://${var.domain_name}" },
+    { name = "SMTP_HOST", value = var.smtp_host },
+    { name = "SMTP_PORT", value = tostring(var.smtp_port) },
+    { name = "EMAIL_FROM", value = var.email_from }
+  ]
+  backend_secrets = [
+    for key in [
+      "DATABASE_URL", "REDIS_URL", "SECRET_KEY", "ENCRYPTION_KEY", "METRICS_TOKEN", "SMTP_USER", "SMTP_PASSWORD",
+      "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_PRICE_ID_PRO", "STRIPE_PRICE_ID_ENTERPRISE",
+      "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"
+    ] : { name = key, valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:${key}::" }
+  ]
+}
+
+# Lets the web containers reach the API at http://api:8000, the address built into the web image
+resource "aws_service_discovery_http_namespace" "internal" {
+  name        = "${var.environment}-erp-internal"
+  description = "Traffic between the ERP services"
+}
+
 # 1. FastAPI API Backend
 resource "aws_ecs_task_definition" "api" {
   family                   = "${var.environment}-erp-api"
@@ -151,34 +181,20 @@ resource "aws_ecs_task_definition" "api" {
   container_definitions = jsonencode([
     {
       name      = "api"
-      image     = "${aws_ecr_repository.api_repo.repository_url}:latest"
+      image     = "${aws_ecr_repository.api_repo.repository_url}:${var.image_tag}"
       essential = true
 
       portMappings = [
         {
+          name          = "http"
           containerPort = 8000
           hostPort      = 8000
           protocol      = "tcp"
         }
       ]
 
-      environment = [
-        { name = "ENVIRONMENT", value = var.environment },
-        { name = "LOG_LEVEL", value = "INFO" },
-        { name = "STRUCTLOG_FORMAT", value = "json" },
-        { name = "PROMETHEUS_ENABLED", value = "true" },
-        { name = "LANGCHAIN_TRACING_V2", value = "true" },
-        { name = "LANGCHAIN_PROJECT", value = "AI-Native-ERP" }
-      ]
-
-      secrets = [
-        { name = "DATABASE_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:DATABASE_URL::" },
-        { name = "SECRET_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SECRET_KEY::" },
-        { name = "REDIS_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:REDIS_URL::" },
-        { name = "STRIPE_SECRET_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_SECRET_KEY::" },
-        { name = "STRIPE_WEBHOOK_SECRET", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:STRIPE_WEBHOOK_SECRET::" },
-        { name = "OPENAI_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:OPENAI_API_KEY::" }
-      ]
+      environment = local.backend_environment
+      secrets     = local.backend_secrets
 
       logConfiguration = {
         logDriver = "awslogs"
@@ -217,7 +233,7 @@ resource "aws_ecs_task_definition" "web" {
   container_definitions = jsonencode([
     {
       name      = "web"
-      image     = "${aws_ecr_repository.web_repo.repository_url}:latest"
+      image     = "${aws_ecr_repository.web_repo.repository_url}:${var.image_tag}"
       essential = true
 
       portMappings = [
@@ -230,7 +246,8 @@ resource "aws_ecs_task_definition" "web" {
 
       environment = [
         { name = "NODE_ENV", value = "production" },
-        { name = "PORT", value = "3000" }
+        { name = "PORT", value = "3000" },
+        { name = "INTERNAL_API_URL", value = "http://api:8000" }
       ]
 
       logConfiguration = {
@@ -243,7 +260,7 @@ resource "aws_ecs_task_definition" "web" {
       }
 
       healthCheck = {
-        command     = ["CMD-SHELL", "curl -f http://localhost:3000/ || exit 1"]
+        command     = ["CMD-SHELL", "curl -f http://localhost:3000/login || exit 1"]
         interval    = 15
         timeout     = 5
         retries     = 3
@@ -270,21 +287,12 @@ resource "aws_ecs_task_definition" "worker" {
   container_definitions = jsonencode([
     {
       name      = "worker"
-      image     = "${aws_ecr_repository.api_repo.repository_url}:latest"
+      image     = "${aws_ecr_repository.api_repo.repository_url}:${var.image_tag}"
       essential = true
       command   = ["celery", "-A", "apps.worker.celery", "worker", "--loglevel=info", "--concurrency=4"]
 
-      environment = [
-        { name = "ENVIRONMENT", value = var.environment },
-        { name = "LOG_LEVEL", value = "INFO" }
-      ]
-
-      secrets = [
-        { name = "DATABASE_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:DATABASE_URL::" },
-        { name = "SECRET_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SECRET_KEY::" },
-        { name = "REDIS_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:REDIS_URL::" },
-        { name = "OPENAI_API_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:OPENAI_API_KEY::" }
-      ]
+      environment = local.backend_environment
+      secrets     = local.backend_secrets
 
       logConfiguration = {
         logDriver = "awslogs"
@@ -300,6 +308,73 @@ resource "aws_ecs_task_definition" "worker" {
   tags = {
     Name = "${var.environment}-erp-worker-task"
   }
+}
+
+# 4. Scheduler (Celery beat) and database migration, from the same image
+resource "aws_ecs_task_definition" "beat" {
+  family                   = "${var.environment}-erp-beat"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "256"
+  memory                   = "1024"
+  execution_role_arn       = aws_iam_role.ecs_execution_role.arn
+  task_role_arn            = aws_iam_role.ecs_task_role.arn
+
+  container_definitions = jsonencode([
+    {
+      name        = "beat"
+      image       = "${aws_ecr_repository.api_repo.repository_url}:${var.image_tag}"
+      essential   = true
+      command     = ["celery", "-A", "apps.worker.celery", "beat", "--loglevel=info"]
+      environment = local.backend_environment
+      secrets     = local.backend_secrets
+
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.ecs_worker.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "beat"
+        }
+      }
+    }
+  ])
+}
+
+# Run by the deployment workflow before the services are updated
+resource "aws_ecs_task_definition" "migrate" {
+  family                   = "${var.environment}-erp-migrate"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "512"
+  memory                   = "1024"
+  execution_role_arn       = aws_iam_role.ecs_execution_role.arn
+  task_role_arn            = aws_iam_role.ecs_task_role.arn
+
+  container_definitions = jsonencode([
+    {
+      name        = "migrate"
+      image       = "${aws_ecr_repository.api_repo.repository_url}:${var.image_tag}"
+      essential   = true
+      command     = ["alembic", "upgrade", "head"]
+      environment = [{ name = "ENVIRONMENT", value = var.environment }]
+      secrets = [
+        { name = "DATABASE_URL", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:MIGRATION_DATABASE_URL::" },
+        { name = "APP_DB_PASSWORD", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:APP_DB_PASSWORD::" },
+        { name = "SECRET_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:SECRET_KEY::" },
+        { name = "ENCRYPTION_KEY", valueFrom = "${aws_secretsmanager_secret.app_secrets.arn}:ENCRYPTION_KEY::" }
+      ]
+
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.ecs_api.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "migrate"
+        }
+      }
+    }
+  ])
 }
 
 # ------------------------------------------------------------------------------
@@ -327,6 +402,19 @@ resource "aws_ecs_service" "api" {
     target_group_arn = aws_lb_target_group.api_tg.arn
     container_name   = "api"
     container_port   = 8000
+  }
+
+  service_connect_configuration {
+    enabled   = true
+    namespace = aws_service_discovery_http_namespace.internal.arn
+
+    service {
+      port_name = "http"
+      client_alias {
+        dns_name = "api"
+        port     = 8000
+      }
+    }
   }
 
   depends_on = [aws_lb_listener.https]
@@ -359,7 +447,13 @@ resource "aws_ecs_service" "web" {
     container_port   = 3000
   }
 
-  depends_on = [aws_lb_listener.https]
+  service_connect_configuration {
+    enabled   = true
+    namespace = aws_service_discovery_http_namespace.internal.arn
+  }
+
+  # A service only learns the addresses that exist when it is deployed
+  depends_on = [aws_lb_listener.https, aws_ecs_service.api]
 
   tags = {
     Name = "${var.environment}-erp-web-service"
@@ -382,6 +476,24 @@ resource "aws_ecs_service" "worker" {
 
   tags = {
     Name = "${var.environment}-erp-worker-service"
+  }
+}
+
+# 4. Scheduler Service: the old task stops before the new one starts, so never two at a time
+resource "aws_ecs_service" "beat" {
+  name            = "${var.environment}-erp-beat-service"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.beat.arn
+  desired_count   = 1
+  launch_type     = "FARGATE"
+
+  deployment_minimum_healthy_percent = 0
+  deployment_maximum_percent         = 100
+
+  network_configuration {
+    subnets          = [aws_subnet.app_1.id, aws_subnet.app_2.id]
+    security_groups  = [aws_security_group.app_sg.id]
+    assign_public_ip = false
   }
 }
 

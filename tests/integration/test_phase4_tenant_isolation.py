@@ -11,13 +11,13 @@ from decimal import Decimal
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy import text, select
 
-from tests.conftest import ASYNC_TEST_DB_URL
+from tests.conftest import APP_DB_URL, ASYNC_TEST_DB_URL
 from packages.database.models import Organization, User
 from packages.database.models.erp.inventory import Product, Warehouse, StockLevel
 from packages.database.models.erp.sales import Customer
 from packages.database.tenant_context import set_tenant_context
 
-APP_USER_DB_URL = ASYNC_TEST_DB_URL.replace("postgres:postgres@", "app_user:app_pass@") if "postgres:postgres@" in ASYNC_TEST_DB_URL else ASYNC_TEST_DB_URL
+APP_USER_DB_URL = APP_DB_URL
 
 
 @pytest.mark.asyncio

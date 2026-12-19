@@ -10,7 +10,7 @@ Business rules:
 
 from enum import Enum as PyEnum
 from sqlalchemy import (
-    Column, String, Text, Numeric, Date, ForeignKey,
+    Column, String, Text, Numeric, Date, DateTime, Integer, ForeignKey,
     CheckConstraint, Index, Enum as SAEnum,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -46,6 +46,7 @@ class Vendor(SoftDeleteMixin, Base):
     payment_terms = Column(String(100), nullable=True)  # e.g. "Net 30"
     currency = Column(String(3), nullable=False, default="USD")
     tax_id = Column(String(100), nullable=True)
+    is_active = Column(Integer, nullable=False, default=1, server_default="1")
 
     # Relationships
     purchase_orders = relationship("PurchaseOrder", back_populates="vendor")
@@ -82,6 +83,9 @@ class PurchaseOrder(SoftDeleteMixin, Base):
     )
     notes = Column(Text, nullable=True)
     currency = Column(String(3), nullable=False, default="USD")
+    created_by_id = Column(PG_UUID(as_uuid=True), nullable=True)
+    approved_by_id = Column(PG_UUID(as_uuid=True), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
 
     # Relationships
     vendor = relationship("Vendor", back_populates="purchase_orders")
@@ -207,4 +211,141 @@ class GoodsReceiptLine(Base):
     __table_args__ = (
         CheckConstraint("quantity_received > 0", name="chk_grl_quantity_positive"),
         Index("ix_grl_receipt", "receipt_id"),
+    )
+
+
+class VendorBillStatus(str, PyEnum):
+    DRAFT = "draft"
+    PENDING_APPROVAL = "pending_approval"
+    APPROVED = "approved"
+    PAID = "paid"
+    VOID = "void"
+
+
+class VendorBill(SoftDeleteMixin, Base):
+    """A vendor bill matched to a purchase order / goods receipt."""
+    __tablename__ = "vendor_bills"
+
+    organization_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    vendor_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("vendors.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    purchase_order_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("purchase_orders.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    goods_receipt_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("goods_receipts.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+
+    bill_number = Column(String(50), nullable=False)
+    bill_date = Column(Date, nullable=False)
+    due_date = Column(Date, nullable=False)
+    status = Column(
+        SAEnum(VendorBillStatus, values_callable=lambda x: [e.value for e in x]),
+        nullable=False,
+        default=VendorBillStatus.DRAFT,
+    )
+    total_amount = Column(Numeric(15, 2), nullable=False)
+    tax_amount = Column(Numeric(15, 2), nullable=False, default=0, server_default="0")
+    currency = Column(String(3), nullable=False, default="USD")
+    notes = Column(Text, nullable=True)
+    created_by_id = Column(PG_UUID(as_uuid=True), nullable=True)
+    approved_by_id = Column(PG_UUID(as_uuid=True), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+
+    vendor = relationship("Vendor")
+    purchase_order = relationship("PurchaseOrder")
+    goods_receipt = relationship("GoodsReceipt")
+    lines = relationship("VendorBillLine", back_populates="bill", cascade="all, delete-orphan")
+    payments = relationship("VendorPayment", back_populates="bill")
+
+    __table_args__ = (
+        CheckConstraint("total_amount >= 0", name="chk_vb_total_non_negative"),
+        Index("ix_vb_organization", "organization_id"),
+        Index("ix_vb_vendor", "vendor_id"),
+        Index("ix_vb_status", "status"),
+    )
+
+
+class VendorBillLine(Base):
+    """A line item on a vendor bill."""
+    __tablename__ = "vendor_bill_lines"
+
+    organization_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    bill_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("vendor_bills.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    po_line_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("purchase_order_lines.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+
+    description = Column(Text, nullable=False)
+    quantity = Column(Numeric(15, 4), nullable=False)
+    unit_cost = Column(Numeric(15, 4), nullable=False)
+    line_total = Column(Numeric(15, 4), nullable=False)
+    tax_rate = Column(Numeric(6, 3), nullable=False, default=0, server_default="0")
+
+    bill = relationship("VendorBill", back_populates="lines")
+
+    __table_args__ = (
+        CheckConstraint("quantity > 0", name="chk_vbl_quantity_positive"),
+        CheckConstraint("line_total >= 0", name="chk_vbl_line_total"),
+        Index("ix_vbl_bill", "bill_id"),
+    )
+
+
+class VendorPayment(Base):
+    """A payment made against a vendor bill."""
+    __tablename__ = "vendor_payments"
+
+    organization_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    bill_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("vendor_bills.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
+    amount = Column(Numeric(15, 2), nullable=False)
+    payment_date = Column(Date, nullable=False)
+    method = Column(String(50), nullable=False)
+    reference = Column(String(255), nullable=True)
+    notes = Column(Text, nullable=True)
+
+    bill = relationship("VendorBill", back_populates="payments")
+
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="chk_vp_amount_positive"),
+        Index("ix_vp_organization", "organization_id"),
+        Index("ix_vp_bill", "bill_id"),
     )

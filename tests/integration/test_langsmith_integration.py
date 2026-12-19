@@ -8,7 +8,9 @@ import pytest
 from unittest.mock import MagicMock, patch
 from httpx import AsyncClient, ASGITransport
 
+from tests.conftest import member_token
 from apps.api.main import app
+from packages.database.tenant_context import set_tenant_context
 from packages.config.settings import settings
 from packages.observability.langsmith_client import LangSmithManager, langsmith_manager
 from packages.agents.graph.graph import run_erp_agent
@@ -129,6 +131,7 @@ async def test_langsmith_observability_api_endpoints():
     admin_id = uuid.uuid4()
 
     async with async_session_scope() as session:
+        await set_tenant_context(session, org_id)
         org = Organization(
             id=org_id,
             name=f"LangSmith Org {uuid.uuid4().hex[:6]}",
@@ -155,7 +158,7 @@ async def test_langsmith_observability_api_endpoints():
         session.add(OrganizationMember(organization_id=org_id, user_id=admin_id, role="admin"))
         await session.commit()
 
-    admin_token = create_access_token(
+    admin_token = await member_token(
         user_id=admin_id, org_id=org_id, role="admin", email=admin.email
     )
 
@@ -198,7 +201,9 @@ async def test_run_erp_agent_with_langsmith_config():
     org_id = uuid.uuid4()
     user_id = uuid.uuid4()
 
-    # Execute general query
+    await member_token(user_id=user_id, org_id=org_id, role="admin")
+
+    # Without a model the keyword router answers and no tokens are used
     result = await run_erp_agent(
         organization_id=org_id,
         user_id=user_id,
@@ -208,7 +213,7 @@ async def test_run_erp_agent_with_langsmith_config():
     )
 
     assert "response" in result
-    assert result["tokens_used"] > 0
+    assert result["tokens_used"] == 0
     assert "latency_ms" in result
     assert result["routed_to"] in [
         "inventory_agent", "sales_agent", "purchasing_agent",

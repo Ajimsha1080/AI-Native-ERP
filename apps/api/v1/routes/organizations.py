@@ -1,25 +1,25 @@
 """Organization routes with tenant isolation and RBAC."""
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import func, select
 from typing import List, Optional
 from uuid import UUID
 
-from packages.database.models import Organization, Workspace, BusinessUnit, Team, User
-from packages.database.tenant_context import TenantDB
-from packages.auth.dependencies import CurrentUser, require_min_role
+from packages.database.models import AuditEvent, AuditEventType, Organization, Workspace, BusinessUnit, Team, User
+from packages.database.tenant_context import TenantDB, get_tenant_db
+from packages.auth.dependencies import CurrentUser, UserTokenPayload, get_current_user, require_min_role
 from ..schemas.user import UserResponse, UserRoleResponse
 from ..schemas.base import PaginatedResponse
-from ..schemas.organization import OrganizationResponse, WorkspaceResponse, BusinessUnitResponse, TeamResponse
+from ..schemas.organization import OrganizationResponse, OrganizationUpdate, WorkspaceResponse, BusinessUnitResponse, TeamResponse
 
 router = APIRouter(prefix="/organizations", tags=["Organizations"])
 
 
 @router.get("", response_model=List[OrganizationResponse])
 async def list_organizations(
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """List current user's organization."""
     if current_user.organization_id:
@@ -35,8 +35,8 @@ async def list_organizations(
 @router.get("/{organization_id}", response_model=OrganizationResponse)
 async def get_organization(
     organization_id: str,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get organization by ID."""
     try:
@@ -64,11 +64,42 @@ async def get_organization(
     return organization
 
 
+@router.patch("/{organization_id}", response_model=OrganizationResponse)
+async def update_organization(
+    organization_id: UUID,
+    body: OrganizationUpdate,
+    db: TenantDB,
+    current_user: UserTokenPayload = Depends(require_min_role("admin")),
+):
+    """Change the name or contact email (admin or above)."""
+    if organization_id != current_user.org_id:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    organization = (await db.execute(select(Organization).where(Organization.id == organization_id))).scalar_one()
+    changes = body.model_dump(exclude_unset=True)
+    for field, value in changes.items():
+        setattr(organization, field, value)
+    db.add(
+        AuditEvent(
+            organization_id=organization_id,
+            user_id=current_user.user_id,
+            user_email=current_user.email,
+            user_role=current_user.role,
+            event_type=AuditEventType.CONFIGURATION_CHANGE,
+            event_name="Organization updated",
+            description=f"Changed: {', '.join(sorted(changes)) or 'nothing'}",
+            result="success",
+        )
+    )
+    await db.commit()
+    await db.refresh(organization)
+    return organization
+
+
 @router.get("/{organization_id}/workspaces", response_model=List[WorkspaceResponse])
 async def get_organization_workspaces(
     organization_id: str,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get organization workspaces."""
     try:
@@ -88,8 +119,8 @@ async def get_organization_workspaces(
 @router.get("/{organization_id}/business-units", response_model=List[BusinessUnitResponse])
 async def get_organization_business_units(
     organization_id: str,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get organization business units."""
     try:
@@ -109,8 +140,8 @@ async def get_organization_business_units(
 @router.get("/{organization_id}/teams", response_model=List[TeamResponse])
 async def get_organization_teams(
     organization_id: str,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get organization teams."""
     try:
@@ -130,10 +161,10 @@ async def get_organization_teams(
 @router.get("/{organization_id}/users", response_model=PaginatedResponse[UserResponse])
 async def get_organization_users(
     organization_id: str,
-    page: int = 1,
-    page_size: int = 20,
-    db: AsyncSession = Depends(TenantDB),
-    current_user: User = Depends(CurrentUser)
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: UserTokenPayload = Depends(get_current_user)
 ):
     """Get organization users."""
     try:
@@ -145,9 +176,9 @@ async def get_organization_users(
         raise HTTPException(status_code=403, detail="Access denied to this organization")
 
     query = select(User).where(User.organization_id == org_uuid)
-    count_query = select(User).where(User.organization_id == org_uuid)
-    total_result = await db.execute(count_query)
-    total = len(total_result.all())
+    total = (
+        await db.execute(select(func.count(User.id)).where(User.organization_id == org_uuid))
+    ).scalar_one()
 
     offset = (page - 1) * page_size
     query = query.offset(offset).limit(page_size)
@@ -184,35 +215,8 @@ async def export_organization_data(
     if current_user.org_id and org_uuid != current_user.org_id:
         raise HTTPException(status_code=403, detail="Access denied to this organization")
 
-    org_res = await db.execute(select(Organization).where(Organization.id == org_uuid))
-    organization = org_res.scalar_one_or_none()
-    if not organization:
-        raise HTTPException(status_code=404, detail="Organization not found")
-
-    ws_res = await db.execute(select(Workspace).where(Workspace.organization_id == org_uuid))
-    workspaces = [{"id": str(w.id), "name": w.name} for w in ws_res.scalars().all()]
-
-    bu_res = await db.execute(select(BusinessUnit).where(BusinessUnit.organization_id == org_uuid))
-    business_units = [{"id": str(b.id), "name": b.name} for b in bu_res.scalars().all()]
-
-    team_res = await db.execute(select(Team).where(Team.organization_id == org_uuid))
-    teams = [{"id": str(t.id), "name": t.name} for t in team_res.scalars().all()]
-
-    from datetime import datetime, timezone
-    return {
-        "organization": {
-            "id": str(organization.id),
-            "name": organization.name,
-            "slug": organization.slug,
-            "plan": organization.plan,
-            "status": organization.status,
-            "created_at": organization.created_at.isoformat() if organization.created_at else None,
-        },
-        "workspaces": workspaces,
-        "business_units": business_units,
-        "teams": teams,
-        "export_timestamp": datetime.now(timezone.utc).isoformat(),
-    }
+    from .compliance import build_tenant_export_payload
+    return await build_tenant_export_payload(db, org_uuid, current_user.user_id)
 
 
 @router.delete("/{organization_id}", status_code=status.HTTP_200_OK)
@@ -222,7 +226,7 @@ async def delete_organization(
     db: TenantDB,
     _: None = Depends(require_min_role("owner")),
 ):
-    """GDPR / Tenant Offboarding: Deactivate organization and revoke access. Owner only."""
+    """GDPR / Tenant Offboarding: close the organization and schedule erasure. Owner only."""
     try:
         org_uuid = UUID(organization_id)
     except ValueError:
@@ -231,27 +235,5 @@ async def delete_organization(
     if current_user.org_id and org_uuid != current_user.org_id:
         raise HTTPException(status_code=403, detail="Access denied to this organization")
 
-    org_res = await db.execute(select(Organization).where(Organization.id == org_uuid))
-    organization = org_res.scalar_one_or_none()
-    if not organization:
-        raise HTTPException(status_code=404, detail="Organization not found")
-
-    organization.status = "suspended"
-
-    from packages.security.audit import log_audit_event
-    from packages.database.models.audit import AuditEventType
-    await log_audit_event(
-        db=db,
-        organization_id=org_uuid,
-        user_id=current_user.user_id,
-        event_type=AuditEventType.SETTINGS_UPDATE,
-        event_name="Organization Deactivated",
-        description=f"Organization {organization.name} was deactivated by owner under tenant termination / GDPR request",
-        user_email=current_user.email,
-        user_role="owner",
-        resource_type="Organization",
-        resource_id=str(org_uuid),
-    )
-
-    await db.commit()
-    return {"message": f"Organization '{organization.name}' has been deactivated successfully."}
+    from .compliance import close_organization_workspace
+    return await close_organization_workspace(db, org_uuid, current_user)

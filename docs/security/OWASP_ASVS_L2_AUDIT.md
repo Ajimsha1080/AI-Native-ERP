@@ -86,7 +86,7 @@ This engineering self-assessment evaluates AI-Native-ERP against OWASP ASVS Leve
 | Requirement | ASVS Ref | Status | Implementation Details |
 | :--- | :--- | :---: | :--- |
 | GDPR Data Portability | 8.3.1 | **PASS** | Machine-readable export endpoints (`/users/me/export` & `/organizations/{id}/export`). |
-| GDPR Right to Erasure | 8.3.2 | **PASS** | Self-service account deactivation & PII anonymization via `DELETE /users/me`. |
+| GDPR Right to Erasure | 8.3.2 | **PASS** | Self-service account anonymization via `DELETE /users/me`; workspace closure & 30-day scheduled erasure via `POST /compliance/delete-account` or `DELETE /organizations/{id}`. |
 | At-rest encryption | 8.2.1 | **PASS** | AWS RDS PostgreSQL and ElastiCache Redis encrypted with KMS keys (`storage_encrypted = true`). |
 
 ---
@@ -146,4 +146,4 @@ This engineering self-assessment evaluates AI-Native-ERP against OWASP ASVS Leve
 1. **Hardware Security Keys (WebAuthn / FIDO2)** (ASVS 2.8):
    - Currently, MFA is supported via TOTP. Integrating WebAuthn / FIDO2 hardware keys will elevate assurance to ASVS Level 3.
 2. **Automated SCIM 2.0 Directory Ingestion** (ASVS 1.5):
-   - Currently, SSO is supported via Google, Azure AD, and Okta OAuth/OIDC. Implementing an inbound SCIM 2.0 listener will automate cross-domain employee provisioning and deprovisioning directly from Okta/Entra ID.
+   - Single sign-on (OIDC / SAML) and SCIM 2.0 directory synchronization are not yet implemented.

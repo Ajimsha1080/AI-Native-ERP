@@ -2,10 +2,13 @@ import type { NextConfig } from "next";
 
 const BACKEND_URL =
   process.env.INTERNAL_API_URL ||
-  process.env.NEXT_PUBLIC_API_URL ||
   "http://127.0.0.1:8010";
 
+// React uses eval only in development
+const isDevelopment = process.env.NODE_ENV === "development";
+
 const nextConfig: NextConfig = {
+  poweredByHeader: false,
   async rewrites() {
     return [
       {
@@ -15,6 +18,10 @@ const nextConfig: NextConfig = {
       {
         source: "/api/health",
         destination: `${BACKEND_URL}/health`,
+      },
+      {
+        source: "/api/ready",
+        destination: `${BACKEND_URL}/ready`,
       },
       {
         source: "/health",
@@ -38,7 +45,7 @@ const nextConfig: NextConfig = {
           {
             key: "Content-Security-Policy",
             value:
-              "default-src 'self'; script-src 'self' 'unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; font-src 'self' data:; connect-src 'self' https: http: ws: wss:; frame-ancestors 'none';",
+              `default-src 'self'; script-src 'self' 'unsafe-inline'${isDevelopment ? " 'unsafe-eval'" : ""}; object-src 'none'; base-uri 'self'; media-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https:; font-src 'self' data:; connect-src 'self'${isDevelopment ? " ws: http:" : ""}; frame-ancestors 'none';`,
           },
           {
             key: "X-Frame-Options",

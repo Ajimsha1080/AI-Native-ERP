@@ -57,7 +57,7 @@ async def list_pending_approvals(
     items = []
     for a in actions:
         raw_s = str(a.status.value if hasattr(a.status, 'value') else a.status).lower()
-        disp_status = "approved" if raw_s in ["approved", "executed"] else ("rejected" if raw_s == "rejected" else "pending")
+        disp_status = "approved" if raw_s in ["approved", "executed"] else ("pending" if raw_s in ["proposed", "approval_required"] else raw_s)
         amount = float(a.estimated_cost or (a.action_data or {}).get("amount", 0.0))
         items.append(
             PendingApprovalResponse(

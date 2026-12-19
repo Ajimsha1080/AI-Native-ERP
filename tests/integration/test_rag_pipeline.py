@@ -19,6 +19,7 @@ import pytest
 import uuid
 from typing import Dict, Any, List
 
+from tests.conftest import member_token
 from packages.rag.pipeline import AdvancedRAGEngine, rag_engine, Citation, RetrievedChunk, RAGResponse, QueryIntent
 from packages.rag.rag_engine import hybrid_rag_engine, GroundedRAGResult
 from packages.rag.vector_store import PGVectorStore
@@ -309,6 +310,7 @@ def test_full_end_to_end_rag_with_verified_citations():
 @pytest.mark.asyncio
 async def test_erp_intent_routing_calculation_and_transactional():
     org_id = uuid.uuid4()
+    await member_token(user_id=uuid.uuid4(), org_id=org_id, role="viewer")
 
     # 1. Calculation branch (total inventory)
     res_calc: AgentRuntimeResponse = await agent_runtime.dispatch(

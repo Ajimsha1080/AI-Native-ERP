@@ -2,21 +2,28 @@
 Jobs REST API routes for polling async Celery task status.
 """
 
-from typing import Dict, Any, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
-from celery.result import AsyncResult
+import logging
+from typing import Any, Literal, Optional
+from uuid import UUID, uuid4
 
-from packages.auth.dependencies import CurrentUser, require_role
+from celery.result import AsyncResult
+from fastapi import APIRouter, HTTPException, status
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+
+from apps.worker.celery import celery_app
 from apps.worker.tasks.reports import generate_inventory_report, generate_sales_report
-from apps.worker.tasks.imports import bulk_import_products
-from apps.worker.tasks.agent_runs import run_agent_async
+from packages.auth.dependencies import CurrentUser
+
+logger = logging.getLogger("api.jobs")
 
 router = APIRouter(prefix="/jobs", tags=["Async Jobs"])
 
+_REPORTS = {"inventory": generate_inventory_report, "sales": generate_sales_report}
+
 
 class EnqueueReportRequest(BaseModel):
-    report_type: str  # "inventory" or "sales"
+    report_type: Literal["inventory", "sales"]
 
 
 class JobResponse(BaseModel):
@@ -32,36 +39,42 @@ class JobStatusResponse(BaseModel):
     error: Optional[str] = None
 
 
-@router.post("/reports", response_model=JobResponse)
-async def enqueue_report_job(
-    body: EnqueueReportRequest,
-    current_user: CurrentUser,
-):
-    if body.report_type == "inventory":
-        task = generate_inventory_report.delay(str(current_user.org_id))
-    elif body.report_type == "sales":
-        task = generate_sales_report.delay(str(current_user.org_id))
-    else:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown report type '{body.report_type}'")
+def _prefix(organization_id: UUID) -> str:
+    """Job ids start with the tenant, which decides who may read the result."""
+    return f"{organization_id}."
 
+
+@router.post("/reports", response_model=JobResponse, status_code=status.HTTP_202_ACCEPTED)
+async def enqueue_report_job(body: EnqueueReportRequest, current_user: CurrentUser):
+    job_id = _prefix(current_user.org_id) + str(uuid4())
+    try:
+        await run_in_threadpool(
+            _REPORTS[body.report_type].apply_async, args=[str(current_user.org_id)], task_id=job_id, retry=False
+        )
+    except Exception:
+        logger.exception("Could not queue a report")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "The report could not be queued. Try again later.")
     return JobResponse(
-        job_id=task.id,
+        job_id=job_id,
         status="queued",
         message=f"{body.report_type.capitalize()} report job queued successfully",
     )
 
 
 @router.get("/{job_id}/status", response_model=JobStatusResponse)
-async def get_job_status(
-    job_id: str,
-    current_user: CurrentUser,
-):
-    task_result = AsyncResult(job_id)
-    state = task_result.state
+async def get_job_status(job_id: str, current_user: CurrentUser):
+    """Status of a job of the caller's organization. Results are kept for 24 hours."""
+    if not job_id.startswith(_prefix(current_user.org_id)):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
 
-    if state == "SUCCESS":
-        return JobStatusResponse(job_id=job_id, status=state, result=task_result.result)
-    elif state == "FAILURE":
-        return JobStatusResponse(job_id=job_id, status=state, error=str(task_result.info))
-    else:
+    def read() -> JobStatusResponse:
+        job = AsyncResult(job_id, app=celery_app)
+        state = job.state
+        if state == "SUCCESS":
+            return JobStatusResponse(job_id=job_id, status=state, result=job.result)
+        if state == "FAILURE":
+            logger.error("Job %s failed: %r", job_id, job.info)
+            return JobStatusResponse(job_id=job_id, status=state, error="The job failed.")
         return JobStatusResponse(job_id=job_id, status=state)
+
+    return await run_in_threadpool(read)

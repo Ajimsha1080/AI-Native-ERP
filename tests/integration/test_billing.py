@@ -9,16 +9,12 @@ from packages.billing.stripe_client import StripeBillingClient, validate_stripe_
 from apps.api.main import app, lifespan
 
 
-def test_settings_fails_fast_in_production_without_stripe_key():
-    """Asserts that Settings model validation rejects production mode without a Stripe key."""
-    with pytest.raises(ValueError) as exc_info:
-        Settings(
-            environment="production",
-            secret_key="a" * 32,
-            stripe_secret_key="",
-            show_errors_in_browser=False
-        )
-    assert "stripe_secret_key" in str(exc_info.value).lower() or "fatal stripe configuration" in str(exc_info.value).lower()
+def test_worker_and_migration_settings_load_in_production_without_stripe_key():
+    """Only the API does billing, and it checks the key when it starts (see below)."""
+    loaded = Settings(
+        environment="production", secret_key="a" * 32, stripe_secret_key="", show_errors_in_browser=False
+    )
+    assert loaded.is_production
 
 
 def test_validate_stripe_configuration_fails_in_production():

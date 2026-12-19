@@ -22,12 +22,11 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ruff mypy pip-audit bandit
-          pip install -r requirements.txt
+          pip install ruff pip-audit bandit
 
       - name: Ruff Linter Check
         run: |
-          ruff check . --ignore E501,F401,B008
+          ruff check .
 
       - name: Bandit Security Analysis
         run: |
@@ -35,7 +34,7 @@ jobs:
 
       - name: Python Dependency Audit (CVEs)
         run: |
-          pip-audit --desc on
+          pip-audit --desc on -r requirements.lock --no-deps --disable-pip
 
   test-backend:
     name: Backend Pytest, Postgres RLS, Redis & Alembic
@@ -84,7 +83,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest-cov
+          pip install -r requirements.lock -r requirements-dev.txt
 
       - name: Verify Alembic Migrations
         run: |
@@ -118,8 +117,9 @@ jobs:
 
       - name: Next.js Typecheck & Lint
         run: |
-          npx --prefix apps/web tsc --noEmit
-          npm --prefix apps/web run lint
+          cd apps/web
+          npx tsc --noEmit
+          npm run lint
 
       - name: Build Next.js Web App
         run: |
@@ -147,7 +147,7 @@ jobs:
         with:
           image-ref: 'agentic-erp-api:ci'
           format: 'table'
-          exit-code: '0'
+          exit-code: '1'
           ignore-unfixed: true
           severity: 'CRITICAL,HIGH'
 

@@ -1,131 +1,98 @@
 """
-Enterprise Real-Time Webhook Ingestion Engine
-Supports HMAC-SHA256 signature verification and push ingestion for Shopify, SAP, QuickBooks, Salesforce, and Custom ERP Webhooks.
+Webhooks sent by connected providers.
+
+Every connector has its own address and its own signing secret, so an event always belongs
+to exactly one tenant. Accepted events are stored in the tenant's audit log.
 """
-
-from fastapi import APIRouter, Header, HTTPException, Request, status
-import hmac
-import hashlib
 import base64
-import os
-from typing import Dict, Any, Optional
+import hashlib
+import hmac
+import json
+import logging
+from typing import Optional
+from uuid import UUID, uuid5
 
-from packages.config import get_settings
+from fastapi import APIRouter, HTTPException, Request, status
+from sqlalchemy import select
+
+from packages.database.models import AuditEvent, AuditEventType, Connector, ConnectorConfig
+from packages.database.tenant_context import RawDB, set_tenant_context
+
+logger = logging.getLogger("api.webhooks")
 
 router = APIRouter(prefix="/webhooks", tags=["Enterprise Webhooks"])
-settings = get_settings()
+
+MAX_BODY_BYTES = 1024 * 1024
+_SIGNATURE_HEADERS = {
+    "shopify": "x-shopify-hmac-sha256",
+    "quickbooks": "intuit-signature",
+}
+_EVENT_HEADERS = ("x-shopify-topic", "x-event-type")
 
 
-def get_webhook_secret() -> str:
-    """Retrieve configured webhook secret from settings or environment."""
-    return os.getenv("WEBHOOK_SECRET") or getattr(settings, "webhook_secret", None) or settings.secret_key
+def signature_is_valid(payload: bytes, signature: Optional[str], secret: str) -> bool:
+    """Check an HMAC-SHA256 signature given as hex, "sha256=<hex>" or base64."""
+    if not signature:
+        return False
+    digest = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()
+    given = signature.strip().removeprefix("sha256=").encode("utf-8")
+    matches_hex = hmac.compare_digest(digest.hex().encode(), given.lower())
+    matches_base64 = hmac.compare_digest(base64.b64encode(digest), given)
+    return matches_hex or matches_base64
 
 
-def verify_webhook_signature(payload_bytes: bytes, signature_header: Optional[str]):
-    """Verify HMAC-SHA256 Webhook Signature with Zero-Trust Safety.
-    
-    Strictly validates cryptographic authenticity. Never fails open.
-    """
-    if not signature_header:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing required Webhook HMAC Signature header. Event rejected."
+@router.post("/{organization_id}/{connector_id}", status_code=status.HTTP_202_ACCEPTED)
+async def receive_webhook(organization_id: UUID, connector_id: UUID, request: Request, db: RawDB):
+    """Verify, deduplicate and store one event."""
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Webhook body is too large")
+
+    await set_tenant_context(db, organization_id)
+    row = (
+        await db.execute(
+            select(Connector, ConnectorConfig.api_secret)
+            .join(ConnectorConfig, ConnectorConfig.connector_id == Connector.id)
+            .where(
+                Connector.id == connector_id,
+                Connector.organization_id == organization_id,
+                Connector.is_active == True,  # noqa: E712
+                ConnectorConfig.config_type == "credentials",
+            )
         )
+    ).first()
+    secret = row[1] if row else None
+    header = _SIGNATURE_HEADERS.get(row[0].provider if row else "", "x-webhook-signature")
+    # The same answer for an unknown connector and a wrong signature reveals nothing
+    if not secret or not signature_is_valid(body, request.headers.get(header), secret):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
 
-    secret = get_webhook_secret().encode("utf-8")
-    
-    # Calculate hex digest
-    expected_hex = hmac.new(secret, payload_bytes, hashlib.sha256).hexdigest()
-    # Calculate base64 digest (e.g., Shopify standard)
-    expected_b64 = base64.b64encode(hmac.new(secret, payload_bytes, hashlib.sha256).digest()).decode("utf-8")
+    connector = row[0]
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Webhook body is not valid JSON") from None
 
-    clean_sig = signature_header.strip()
-    if clean_sig.startswith("sha256="):
-        clean_sig = clean_sig[7:]
-
-    is_valid_hex = hmac.compare_digest(expected_hex.lower(), clean_sig.lower())
-    is_valid_b64 = hmac.compare_digest(expected_b64, clean_sig)
-
-    if not (is_valid_hex or is_valid_b64):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Webhook HMAC Signature. Cryptographic signature check failed."
+    # The same delivery always gets the same id, so a retry by the provider is stored once
+    delivery = request.headers.get("x-shopify-webhook-id") or hashlib.sha256(body).hexdigest()
+    event_id = uuid5(connector.id, delivery)
+    if await db.get(AuditEvent, event_id):
+        return {"status": "duplicate", "event_id": str(event_id)}
+    event_name = next((request.headers[h] for h in _EVENT_HEADERS if h in request.headers), None)
+    if not event_name and isinstance(payload, dict):
+        event_name = payload.get("event") or payload.get("event_type")
+    db.add(
+        AuditEvent(
+            id=event_id,
+            organization_id=organization_id,
+            event_type=AuditEventType.WEBHOOK_RECEIVED,
+            event_name=f"Webhook: {str(event_name or 'event')[:200]}",
+            description=f"Received from connector {connector.name}",
+            meta_data={"connector_id": str(connector.id), "payload": payload},
+            result="success",
         )
-
-@router.post("/shopify")
-async def handle_shopify_webhook(request: Request, x_shopify_hmac_sha256: str = Header(None)):
-    """Instant Shopify E-Commerce Sale & Stockout Alert Webhook"""
-    body = await request.body()
-    verify_webhook_signature(body, x_shopify_hmac_sha256)
-    data = await request.json()
-    
-    order_id = data.get("id", "ORD-SHOP-991")
-    total_price = data.get("total_price", "240.00")
-    
-    return {
-        "status": "success",
-        "provider": "Shopify Plus",
-        "event": "orders/create",
-        "order_id": order_id,
-        "amount": total_price,
-        "processed_by": "Sales Agent & Inventory Agent"
-    }
-
-@router.post("/sap")
-async def handle_sap_webhook(request: Request, x_sap_signature: str = Header(None)):
-    """Real-Time SAP S/4HANA Ledger & Purchase Order Webhook"""
-    body = await request.body()
-    verify_webhook_signature(body, x_sap_signature)
-    data = await request.json()
-    
-    return {
-        "status": "success",
-        "provider": "SAP S/4HANA Cloud",
-        "event": data.get("event", "PO_STATUS_CHANGED"),
-        "po_number": data.get("po_number", "PO-2026-8801"),
-        "processed_by": "Procurement Agent & Finance Agent"
-    }
-
-@router.post("/quickbooks")
-async def handle_quickbooks_webhook(request: Request, x_qb_signature: str = Header(None)):
-    """QuickBooks Online Payment & Overdue Invoice Webhook"""
-    body = await request.body()
-    verify_webhook_signature(body, x_qb_signature)
-    data = await request.json()
-    
-    return {
-        "status": "success",
-        "provider": "QuickBooks Online",
-        "event": data.get("event", "INVOICE_PAID"),
-        "invoice_id": data.get("invoice_id", "INV-2026-302"),
-        "processed_by": "Finance Agent"
-    }
-
-@router.post("/salesforce")
-async def handle_salesforce_webhook(request: Request, x_salesforce_signature: str = Header(None)):
-    """Salesforce CRM Opportunity Pipeline Sync Webhook"""
-    body = await request.body()
-    verify_webhook_signature(body, x_salesforce_signature)
-    data = await request.json()
-    
-    return {
-        "status": "success",
-        "provider": "Salesforce CRM",
-        "event": data.get("event", "OPPORTUNITY_CLOSED_WON"),
-        "opportunity_id": data.get("opportunity_id", "OPP-99012"),
-        "processed_by": "Sales Agent"
-    }
-
-@router.post("/custom")
-async def handle_custom_webhook(request: Request, x_custom_signature: str = Header(None)):
-    """Custom Enterprise In-House ERP Webhook"""
-    body = await request.body()
-    verify_webhook_signature(body, x_custom_signature)
-    data = await request.json()
-    
-    return {
-        "status": "success",
-        "provider": "Custom Enterprise ERP Gateway",
-        "event_received": data.get("event_type", "GENERIC_ERP_EVENT"),
-        "processed_by": "Agent Orchestrator"
-    }
+    )
+    await db.commit()
+    return {"status": "accepted", "event_id": str(event_id)}

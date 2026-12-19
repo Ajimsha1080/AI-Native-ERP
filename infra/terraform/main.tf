@@ -256,6 +256,14 @@ resource "aws_security_group" "app_sg" {
     security_groups = [aws_security_group.alb_sg.id]
   }
 
+  ingress {
+    description = "API traffic from the web containers"
+    from_port   = 8000
+    to_port     = 8000
+    protocol    = "tcp"
+    self        = true
+  }
+
   egress {
     description = "Outbound egress for external APIs (Stripe, LLMs) and DB"
     from_port   = 0

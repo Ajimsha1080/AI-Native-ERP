@@ -5,49 +5,57 @@ Background tasks for database retention enforcement, temporary file pruning,
 session token cleanup, and log rotation.
 """
 
+import asyncio
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 from pathlib import Path
-import os
 import gzip
 import logging
 
 from celery import shared_task
-from sqlalchemy import delete
+from sqlalchemy import delete, select, update
 
-from packages.database.core import async_session_scope
-from packages.database.models import WorkflowExecution, AuditEvent
+from apps.worker.runtime import all_organization_ids, async_task, tenant_session
+from packages.database.models import Organization, Workflow, WorkflowExecution
 from packages.database.models.erp.agent_runs import AgentRun
+from packages.database.models.erp.sales import Invoice, InvoiceStatus
+from packages.database.tenant_data import erase_organization, erasure_due
 from packages.config import get_settings
 
 logger = logging.getLogger("worker.cleanup")
 settings = get_settings()
 
 
-@shared_task(bind=True, name="cleanup.cleanup_old_executions")
+@async_task(bind=True, name="cleanup.cleanup_old_executions")
 async def cleanup_old_executions_task(
     self,
     days: Optional[int] = None
 ) -> Dict[str, Any]:
-    """Prunes execution and audit logs older than retention period."""
+    """Delete agent runs and workflow executions older than the retention period. Audit events are kept."""
     start_time = datetime.now(timezone.utc)
-    retention_days = days or getattr(settings, "data_retention_days", 90)
+    retention_days = settings.data_retention_days if days is None else days
     cutoff_date = (datetime.now(timezone.utc) - timedelta(days=retention_days)).replace(tzinfo=None)
 
-    async with async_session_scope() as session:
-        # Delete old AgentRuns
-        del_runs = await session.execute(
-            delete(AgentRun).where(AgentRun.created_at < cutoff_date)
-        )
-        runs_deleted = del_runs.rowcount
-
-        # Delete old WorkflowExecutions
-        del_wf = await session.execute(
-            delete(WorkflowExecution).where(WorkflowExecution.started_at < cutoff_date)
-        )
-        wf_deleted = del_wf.rowcount
-
-        await session.commit()
+    runs_deleted = wf_deleted = 0
+    for organization_id in await all_organization_ids():
+        async with tenant_session(organization_id) as session:
+            runs = await session.execute(
+                delete(AgentRun).where(AgentRun.organization_id == organization_id, AgentRun.created_at < cutoff_date)
+            )
+            # Executions have no tenant column; their workflow does
+            executions = await session.execute(
+                delete(WorkflowExecution)
+                .where(
+                    WorkflowExecution.started_at < cutoff_date,
+                    WorkflowExecution.workflow_id.in_(
+                        select(Workflow.id).where(Workflow.organization_id == organization_id)
+                    ),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await session.commit()
+            runs_deleted += runs.rowcount
+            wf_deleted += executions.rowcount
 
     duration = (datetime.now(timezone.utc) - start_time).total_seconds()
     logger.info(f"Retention cleanup purged {runs_deleted} agent runs and {wf_deleted} workflow executions older than {retention_days} days.")
@@ -60,6 +68,62 @@ async def cleanup_old_executions_task(
     }
 
 
+@async_task(bind=True, name="cleanup.erase_closed_organizations")
+async def erase_closed_organizations_task(self) -> Dict[str, Any]:
+    """Permanently delete organizations whose owner asked for it long enough ago."""
+    erased, failed = [], []
+    for organization_id in await all_organization_ids():
+        async with tenant_session(organization_id) as session:
+            organization = (
+                await session.execute(
+                    select(Organization).where(Organization.id == organization_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if organization is None or not erasure_due(organization):
+                continue
+            try:
+                await erase_organization(session, organization_id)
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                logger.exception("Organization %s could not be erased", organization_id)
+                failed.append(str(organization_id))
+                continue
+            logger.info("Organization %s was erased at the request of its owner", organization_id)
+            erased.append(str(organization_id))
+    if failed:
+        raise RuntimeError(f"Organizations not erased: {', '.join(failed)}")
+    return {"status": "completed", "erased": erased}
+
+
+@async_task(bind=True, name="sales.mark_overdue_invoices")
+async def mark_overdue_invoices_task(self) -> Dict[str, Any]:
+    """Sent invoices become overdue on the day after their due date."""
+    today = datetime.now(timezone.utc).date()
+    org_ids = await all_organization_ids()
+    sem = asyncio.Semaphore(20)
+
+    async def _mark_org(organization_id) -> int:
+        async with sem:
+            async with tenant_session(organization_id) as session:
+                result = await session.execute(
+                    update(Invoice)
+                    .where(
+                        Invoice.organization_id == organization_id,
+                        Invoice.status == InvoiceStatus.SENT,
+                        Invoice.due_date < today,
+                        Invoice.is_deleted.is_(False),
+                    )
+                    .values(status=InvoiceStatus.OVERDUE)
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
+                return result.rowcount
+
+    counts = await asyncio.gather(*(_mark_org(oid) for oid in org_ids))
+    return {"status": "completed", "overdue": sum(counts)}
+
+
 @shared_task(bind=True, name="cleanup.cleanup_temp_files")
 def cleanup_temp_files_task(
     self,
@@ -68,7 +132,7 @@ def cleanup_temp_files_task(
 ) -> Dict[str, Any]:
     """Cleans up temporary files in upload/cache directories."""
     start_time = datetime.now(timezone.utc)
-    target_dir = Path(temp_dir or getattr(settings, "upload_dir", "./temp_uploads"))
+    target_dir = Path(temp_dir or settings.upload_dir)
 
     if not target_dir.exists():
         return {

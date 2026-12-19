@@ -14,7 +14,7 @@ from packages.schemas.erp import (
     DepartmentCreate, DepartmentResponse,
     EmployeeCreate, EmployeeResponse,
     AttendanceCreate, AttendanceResponse,
-    LeaveRequestCreate, LeaveRequestResponse,
+    LeaveRequestCreate, LeaveRequestResponse, RejectLeaveRequest,
 )
 
 router = APIRouter(prefix="/hr", tags=["HR"])
@@ -41,6 +41,7 @@ async def create_department(
 async def list_departments(
     current_user: CurrentUser,
     db: TenantDB,
+    _: None = Depends(require_role("owner", "admin", "manager")),
 ):
     service = HRService(db)
     return await service.list_departments(current_user.org_id)
@@ -77,6 +78,7 @@ async def list_employees(
     department_id: Optional[UUID] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    _: None = Depends(require_role("owner", "admin", "manager")),
 ):
     service = HRService(db)
     return await service.list_employees(
@@ -107,6 +109,7 @@ async def create_leave_request(
     body: LeaveRequestCreate,
     current_user: CurrentUser,
     db: TenantDB,
+    _: None = Depends(require_role("owner", "admin", "manager")),
 ):
     service = HRService(db)
     return await service.create_leave_request(
@@ -133,6 +136,20 @@ async def approve_leave_request(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
+@router.post("/leave-requests/{leave_id}/reject", response_model=LeaveRequestResponse)
+async def reject_leave_request(
+    leave_id: UUID,
+    body: RejectLeaveRequest,
+    current_user: CurrentUser,
+    db: TenantDB,
+    _: None = Depends(require_role("owner", "admin", "manager")),
+):
+    try:
+        return await HRService(db).reject_leave_request(leave_id, current_user.user_id, body.reason)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+
+
 @router.get("/leave-requests", response_model=List[LeaveRequestResponse])
 async def list_leave_requests(
     current_user: CurrentUser,
@@ -140,6 +157,7 @@ async def list_leave_requests(
     status: Optional[LeaveStatus] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    _: None = Depends(require_role("owner", "admin", "manager")),
 ):
     service = HRService(db)
     return await service.list_leave_requests(

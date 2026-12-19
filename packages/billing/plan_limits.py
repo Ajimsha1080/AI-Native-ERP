@@ -16,6 +16,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.billing.usage import tokens_used_today
 from packages.database.models.organization import Organization
 from packages.database.models.user import OrganizationMember
 
@@ -126,7 +127,7 @@ class PlanLimitEnforcer:
     async def check_token_budget(
         cls, session: AsyncSession, organization_id: UUID, tokens_requested: int = 1
     ) -> None:
-        """Checks daily token budget and raises 402 if exceeded or gated."""
+        """Raises 402 if the subscription is suspended or today's tokens are used up."""
         details = await cls.get_org_plan_details(session, organization_id)
         if details["is_gated"]:
             raise PlanLimitExceededError(
@@ -135,9 +136,11 @@ class PlanLimitEnforcer:
             )
 
         daily_budget = details["limits"]["token_budget_daily"]
-        if tokens_requested > daily_budget:
+        used = await tokens_used_today(session, organization_id)
+        if used + tokens_requested > daily_budget:
             raise PlanLimitExceededError(
-                f"Requested {tokens_requested} tokens exceeds your daily quota of {daily_budget:,} for '{details['plan']}' plan."
+                f"Daily AI quota reached: {used:,} of {daily_budget:,} tokens used on the "
+                f"'{details['plan']}' plan. It resets at midnight UTC."
             )
 
     @classmethod

@@ -26,7 +26,7 @@ from packages.billing.stripe_client import StripeBillingClient
 from packages.config.settings import settings
 from packages.database.models import Organization, OrganizationMember, OrganizationMemberRole, User
 from packages.database.models.billing import ProcessedStripeEvent
-from tests.conftest import ASYNC_TEST_DB_URL
+from tests.conftest import stripe_signature, ASYNC_TEST_DB_URL
 
 
 @pytest.mark.asyncio
@@ -74,12 +74,12 @@ async def test_webhook_idempotency_via_processed_stripe_events():
     raw_payload = json.dumps(payload_dict).encode("utf-8")
 
     # First delivery: processed
-    res1 = await StripeBillingClient.handle_webhook(raw_payload, sig_header="test_sig")
+    res1 = await StripeBillingClient.handle_webhook(raw_payload, sig_header=stripe_signature(raw_payload))
     assert res1["status"] == "processed"
     assert res1["event_id"] == evt_id
 
     # Second delivery: duplicate skipped
-    res2 = await StripeBillingClient.handle_webhook(raw_payload, sig_header="test_sig")
+    res2 = await StripeBillingClient.handle_webhook(raw_payload, sig_header=stripe_signature(raw_payload))
     assert res2["status"] == "duplicate_skipped"
     assert res2["event_id"] == evt_id
 
@@ -128,7 +128,7 @@ async def test_webhook_org_lookup_by_stripe_customer_id():
         },
     }
     raw_payload = json.dumps(payload_dict).encode("utf-8")
-    await StripeBillingClient.handle_webhook(raw_payload, sig_header="test_sig")
+    await StripeBillingClient.handle_webhook(raw_payload, sig_header=stripe_signature(raw_payload))
 
     # Assert organization is updated to past_due with past_due_since recorded
     async with session_factory() as session:
@@ -144,7 +144,7 @@ async def test_webhook_org_lookup_by_stripe_customer_id():
         "type": "invoice.paid",
         "data": {"object": {"customer": cust_id}},
     }).encode("utf-8")
-    await StripeBillingClient.handle_webhook(paid_payload, sig_header="test_sig")
+    await StripeBillingClient.handle_webhook(paid_payload, sig_header=stripe_signature(paid_payload))
 
     async with session_factory() as session:
         res = await session.execute(select(Organization).where(Organization.id == org_id))

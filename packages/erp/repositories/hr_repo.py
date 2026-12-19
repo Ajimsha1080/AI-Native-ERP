@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.database.models.erp.hr import (
     Department, Employee, AttendanceRecord, LeaveRequest, LeaveStatus, LeaveType
 )
+from packages.erp.validation import ErpValidationError
 
 
 class HRRepository:
@@ -165,11 +166,13 @@ class HRRepository:
         rejection_reason: Optional[str] = None,
     ) -> Optional[LeaveRequest]:
         result = await self._session.execute(
-            select(LeaveRequest).where(LeaveRequest.id == leave_id)
+            select(LeaveRequest).where(LeaveRequest.id == leave_id).with_for_update()
         )
         req = result.scalar_one_or_none()
         if not req:
             return None
+        if req.status != LeaveStatus.PENDING:
+            raise ErpValidationError(f"This leave request is already {req.status.value}.")
         req.status = status
         req.approved_by_id = approved_by_id
         if status == LeaveStatus.APPROVED:

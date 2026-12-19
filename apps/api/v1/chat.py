@@ -10,29 +10,65 @@ Coordinates the 6-Layer Architecture:
 - Layer 6: LLM Gateway & Synthesis (llm_service.py)
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
-from uuid import UUID
+from typing import List, Literal, Optional
+
+from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from packages.security.guardrails import guardrails
 from packages.agents.agent_runtime import agent_runtime, AgentRuntimeResponse
-from packages.agents.memory import memory_manager
+from packages.agents.base import AgentUnavailableError
+from packages.ai.litellm_gateway import llm_configured
 from packages.auth.dependencies import CurrentUser
+from packages.billing.usage import record_agent_run, track_llm_usage
+from packages.database.models.erp.agent_runs import AgentRun
 from packages.database.tenant_context import TenantDB
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
 
+HISTORY_MESSAGES = 10
+
+
 class ChatMessage(BaseModel):
-    role: str
-    content: str
+    # No "system": a client must not be able to add instructions for the model
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=20_000)
 
 
 class ChatRequest(BaseModel):
-    messages: List[ChatMessage]
-    session_id: Optional[str] = "default-session"
+    messages: List[ChatMessage] = Field(..., max_length=200)
+    session_id: Optional[str] = Field("default-session", max_length=100)
     scope: Optional[str] = None
+
+
+async def _conversation(db: TenantDB, user: CurrentUser, session_id: str, limit: int) -> List[AgentRun]:
+    """The last completed turns of this user's conversation, oldest first."""
+    runs = await db.execute(
+        select(AgentRun)
+        .where(
+            AgentRun.organization_id == user.org_id,
+            AgentRun.user_id == user.user_id,
+            AgentRun.graph_name == "chat",
+            AgentRun.session_id == session_id,
+            AgentRun.response.is_not(None),
+        )
+        .order_by(AgentRun.created_at.desc())
+        .limit(limit)
+    )
+    return list(reversed(runs.scalars().all()))
+
+
+@router.get("/history")
+async def chat_history(
+    current_user: CurrentUser, db: TenantDB, session_id: str = Query("default-session", max_length=100)
+):
+    """Earlier messages of the caller's own conversation."""
+    messages = []
+    for run in await _conversation(db, current_user, session_id, 50):
+        messages += [{"role": "user", "content": run.prompt}, {"role": "assistant", "content": run.response}]
+    return {"session_id": session_id, "messages": messages}
 
 
 @router.post("")
@@ -68,10 +104,13 @@ async def chat_with_agent(
         }
 
     # Format multi-turn history for contextual query rewriter
-    chat_history = [{"role": m.role, "content": m.content} for m in request.messages[:-1]]
+    chat_history = [{"role": m.role, "content": m.content} for m in request.messages[:-1]][-HISTORY_MESSAGES:]
+    if not chat_history:
+        # A reloaded page sends only the new message; continue the stored conversation
+        for run in await _conversation(db, current_user, session_id, HISTORY_MESSAGES // 2):
+            chat_history += [{"role": "user", "content": run.prompt}, {"role": "assistant", "content": run.response}]
 
-    from packages.config.settings import settings
-    if not settings.openai_api_key and not settings.anthropic_api_key:
+    if not llm_configured():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI Service Unavailable: No valid LLM or embedding provider credentials configured on server."
@@ -81,37 +120,25 @@ async def chat_with_agent(
     # LAYER 2 - 6: Dispatch across 4-Way Router & Hybrid RAG Engine
     # -------------------------------------------------------------------------
     try:
-        runtime_res: AgentRuntimeResponse = await agent_runtime.dispatch(
-            query=sanitized_query,
-            organization_id=org_id,
-            chat_history=chat_history,
-            scope=request.scope
-        )
-    except Exception as e:
-        from packages.rag.embedding_service import EmbeddingServiceError
-        if isinstance(e, EmbeddingServiceError) or "EmbeddingServiceError" in type(e).__name__:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"AI Service Unavailable: {str(e)}"
+        with track_llm_usage() as usage:
+            runtime_res: AgentRuntimeResponse = await agent_runtime.dispatch(
+                query=sanitized_query,
+                organization_id=org_id,
+                chat_history=chat_history,
+                scope=request.scope,
+                user_id=current_user.user_id,
+                user_role=current_user.role,
+                readable_departments=current_user.readable_departments,
             )
-        raise
+    except AgentUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
     # Sanitize outgoing response text to guarantee no PII, credit cards, or secrets leak
     clean_response = guardrails.sanitize_output(runtime_res.response_text)
 
-    # Persist turns to memory buffer with strict tenant and session isolation
-    memory = memory_manager.get_memory_for_agent("Master ERP Orchestrator", organization_id=org_id)
-    memory.add_conversation_turn(
-        role="user",
-        message=sanitized_query,
+    await record_agent_run(
+        org_id, current_user.user_id, "chat", sanitized_query, clean_response, usage, int(runtime_res.latency_ms),
         session_id=session_id,
-        metadata={"session_id": session_id, "user_id": str(current_user.user_id)}
-    )
-    memory.add_conversation_turn(
-        role="assistant",
-        message=clean_response,
-        session_id=session_id,
-        metadata={"branch": runtime_res.branch}
     )
 
     return {

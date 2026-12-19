@@ -10,6 +10,8 @@ Tests:
 """
 
 import pytest
+from uuid import uuid4
+from tests.conftest import member_token
 from httpx import AsyncClient, ASGITransport
 
 from apps.api.main import app
@@ -96,11 +98,15 @@ async def test_tts_api_endpoints():
         assert voices_data["status"] == "success"
         assert len(voices_data["voices"]) >= 5
 
-        # 2. Test GET /api/v1/tts/speak
+        # Synthesis costs money, so it needs a login (GET /speak is removed so text never sits in URLs)
+        assert (await client.get("/api/v1/tts/speak?text=Hello")).status_code == 405
+        assert (await client.post("/api/v1/tts/speak", json={"text": "Hello"})).status_code in (401, 403)
+        token = await member_token(user_id=uuid4(), org_id=uuid4(), role="viewer")
+        client.headers["Authorization"] = f"Bearer {token}"
+
+        # 2. GET /api/v1/tts/speak remains disabled even when authenticated
         res_speak_get = await client.get("/api/v1/tts/speak?text=Hello+from+Agentic+ERP&voice=en-US-AriaNeural")
-        assert res_speak_get.status_code == 200
-        assert res_speak_get.headers["content-type"] == "audio/mpeg"
-        assert len(res_speak_get.content) > 200
+        assert res_speak_get.status_code == 405
 
         # 3. Test POST /api/v1/tts/speak
         res_speak_post = await client.post(

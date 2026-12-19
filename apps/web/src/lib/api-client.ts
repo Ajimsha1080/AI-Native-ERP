@@ -3,34 +3,22 @@
  * Zero 3rd party dependencies - direct REST communication with automatic token lifecycle.
  */
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL ||
-  (typeof window !== "undefined" ? "" : process.env.INTERNAL_API_URL || "http://127.0.0.1:8010");
+import { errorText } from "./api-error";
+
+// In the browser the API is under the same address as the web app (see rewrites in next.config.ts)
+const API_BASE = typeof window !== "undefined" ? "" : process.env.INTERNAL_API_URL || "http://127.0.0.1:8010";
+
+export function getCsrfToken(): string | null {
+  if (typeof document === "undefined") return null;
+  const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
 
 class ApiClient {
   private base: string;
-  private cachedToken: string | null = null;
 
   constructor(baseUrl: string) {
     this.base = baseUrl ? baseUrl.replace(/\/$/, "") : "";
-  }
-
-  public setToken(token: string | null) {
-    this.cachedToken = token;
-  }
-
-  private async getAuthToken(): Promise<string | null> {
-    if (this.cachedToken) return this.cachedToken;
-    if (typeof window === "undefined") return null;
-    try {
-      const res = await fetch("/api/auth/me");
-      if (res.ok) {
-        const data = await res.json();
-        this.cachedToken = data.token || null;
-        return this.cachedToken;
-      }
-    } catch {}
-    return null;
   }
 
   private async request(endpoint: string, options: RequestInit = {}): Promise<any> {
@@ -46,11 +34,11 @@ class ApiClient {
       headers.set("Content-Type", "application/json");
     }
 
-    // Attach Bearer token if not present
-    if (!headers.has("Authorization")) {
-      const token = await this.getAuthToken();
-      if (token) {
-        headers.set("Authorization", `Bearer ${token}`);
+    const method = (options.method || "GET").toUpperCase();
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && !headers.has("X-CSRF-Token")) {
+      const csrf = getCsrfToken();
+      if (csrf) {
+        headers.set("X-CSRF-Token", csrf);
       }
     }
 
@@ -62,18 +50,25 @@ class ApiClient {
 
     let response = await fetch(url, config);
 
-    // If 401 Unauthorized, perform silent token refresh
+    // If 401 Unauthorized, perform silent token refresh via HttpOnly cookie
     if (response.status === 401 && typeof window !== "undefined") {
-      this.cachedToken = null;
       try {
-        const refreshRes = await fetch("/api/auth/refresh", { method: "POST" });
+        const csrf = getCsrfToken();
+        const refreshRes = await fetch("/api/auth/refresh", {
+          method: "POST",
+          credentials: "include",
+          headers: csrf ? { "X-CSRF-Token": csrf } : {},
+        });
         if (refreshRes.ok) {
-          const refreshData = await refreshRes.json();
-          if (refreshData.access_token) {
-            this.cachedToken = refreshData.access_token;
-            headers.set("Authorization", `Bearer ${refreshData.access_token}`);
-            response = await fetch(url, { ...options, headers, credentials: "include" });
+          const retryHeaders = new Headers(options.headers || {});
+          if (!retryHeaders.has("Content-Type") && !(options.body instanceof FormData)) {
+            retryHeaders.set("Content-Type", "application/json");
           }
+          const newCsrf = getCsrfToken();
+          if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && newCsrf) {
+            retryHeaders.set("X-CSRF-Token", newCsrf);
+          }
+          response = await fetch(url, { ...options, headers: retryHeaders, credentials: "include" });
         }
       } catch {}
     }
@@ -82,12 +77,12 @@ class ApiClient {
       let errDetail = `HTTP ${response.status}`;
       try {
         const errData = await response.json();
-        errDetail = errData.detail || errData.message || errDetail;
+        errDetail = errorText(errData, errData.message || errDetail);
       } catch {}
       throw new Error(errDetail);
     }
 
-    return response.json();
+    return response.status === 204 ? null : response.json();
   }
 
   get(endpoint: string, options: RequestInit = {}) {
@@ -108,6 +103,19 @@ class ApiClient {
       method: "PUT",
       body: body ? JSON.stringify(body) : undefined,
     });
+  }
+
+  patch(endpoint: string, body?: any, options: RequestInit = {}) {
+    return this.request(endpoint, {
+      ...options,
+      method: "PATCH",
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  }
+
+  /** Send a form with files. */
+  upload(endpoint: string, form: FormData) {
+    return this.request(endpoint, { method: "POST", body: form });
   }
 
   delete(endpoint: string, options: RequestInit = {}) {

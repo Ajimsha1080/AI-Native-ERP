@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.database.models.erp.accounting import (
     Account, JournalEntry, AccountType, EntryStatus
 )
+from packages.erp.validation import ErpValidationError
 from packages.erp.repositories.accounting_repo import (
     AccountingRepository, JournalImbalanceError
 )
@@ -76,13 +77,21 @@ class AccountingService:
             created_by_id=created_by_id,
         )
         await self.session.commit()
+        await self.session.refresh(entry, ["lines"])
         return entry
 
-    async def post_journal_entry(self, entry_id: UUID) -> JournalEntry:
+    async def post_journal_entry(
+        self, entry_id: UUID, posted_by_id: Optional[UUID] = None, limit: Optional[Decimal] = None
+    ) -> JournalEntry:
         """
-        Validates double-entry debits == credits balance and posts entry.
+        Validates double-entry debits == credits balance and posts entry. Above the limit of
+        the organization, the creator cannot post it.
         """
         entry = await self.repo.post_journal_entry(entry_id)
+        total = sum((line.debit for line in entry.lines), Decimal("0"))
+        if limit is not None and total > limit and entry.created_by_id == posted_by_id:
+            await self.session.rollback()
+            raise ErpValidationError(f"Entries above {limit:,.2f} must be posted by someone other than their creator.")
         await self.session.commit()
         return entry
 
