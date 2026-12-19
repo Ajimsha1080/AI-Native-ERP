@@ -191,15 +191,25 @@ async def upload_document(
 
     from apps.worker.tasks.knowledge import process_document_task
 
-    task = process_document_task.delay(
-        organization_id=str(current_user.org_id),
-        document_id=str(new_doc.id),
-        knowledge_document_id=str(kd.id),
-        storage_key=storage_key,
-        file_name=filename,
-        department=department,
-        user_id=str(current_user.user_id),
-    )
+    try:
+        task = process_document_task.delay(
+            organization_id=str(current_user.org_id),
+            document_id=str(new_doc.id),
+            knowledge_document_id=str(kd.id),
+            storage_key=storage_key,
+            file_name=filename,
+            department=department,
+            user_id=str(current_user.user_id),
+        )
+    except Exception as exc:
+        kd.status = "failed"
+        kd.processing_error = f"Queue unavailable: {type(exc).__name__}"
+        await db.commit()
+        logger.warning("Failed to enqueue document %s for processing: %s", new_doc.id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Document processing queue is temporarily unavailable. Use retry once it recovers.",
+        ) from exc
 
     return {
         "ok": True,
@@ -241,15 +251,25 @@ async def retry_document_indexing(
 
     from apps.worker.tasks.knowledge import process_document_task
 
-    task = process_document_task.delay(
-        organization_id=str(current_user.org_id),
-        document_id=str(doc.id),
-        knowledge_document_id=str(kd.id),
-        storage_key=doc.storage_path,
-        file_name=doc.file_name,
-        department=doc.access_level or GLOBAL,
-        user_id=str(current_user.user_id),
-    )
+    try:
+        task = process_document_task.delay(
+            organization_id=str(current_user.org_id),
+            document_id=str(doc.id),
+            knowledge_document_id=str(kd.id),
+            storage_key=doc.storage_path,
+            file_name=doc.file_name,
+            department=doc.access_level or GLOBAL,
+            user_id=str(current_user.user_id),
+        )
+    except Exception as exc:
+        kd.status = "failed"
+        kd.processing_error = f"Queue unavailable: {type(exc).__name__}"
+        await db.commit()
+        logger.warning("Failed to re-enqueue document %s for processing: %s", doc.id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Document processing queue is temporarily unavailable. Please try again later.",
+        ) from exc
     return {
         "ok": True,
         "document_id": str(doc.id),
