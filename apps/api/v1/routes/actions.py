@@ -7,7 +7,7 @@ from uuid import UUID
 from datetime import datetime, timezone
 
 from packages.database.tenant_context import TenantDB
-from packages.agents.approval_service import evaluate_action_amount
+from packages.agents.approval_service import enrich_action_details, evaluate_action_amount
 from packages.auth.dependencies import CurrentUser, UserTokenPayload, require_min_role
 from packages.database.models import (
     Action, Approval, Agent, AuditEvent, AuditEventType, ActionStatus
@@ -32,6 +32,7 @@ async def get_approvals_queue(
     )
     result = await db.execute(stmt)
     rows = result.all()
+    enriched = await enrich_action_details(db, current_user.org_id, [a for a, _ in rows])
 
     items = []
     for action, agent in rows:
@@ -48,22 +49,51 @@ async def get_approvals_queue(
         if action.action_data and isinstance(action.action_data, dict):
             amount_val = float(action.action_data.get("amount", 0.0))
 
+        meta = enriched.get(action.id, {})
+        currency = meta.get("currency") or "USD"
+        amt_str = f"${amount_val:,.2f}" if currency == "USD" else f"{currency} {amount_val:,.2f}"
+        detail_lines = []
+        if meta.get("vendor_name"):
+            detail_lines.append(f"Vendor: {meta['vendor_name']}")
+        if meta.get("warehouse_name"):
+            detail_lines.append(f"Warehouse: {meta['warehouse_name']}")
+        if meta.get("invoice_number"):
+            detail_lines.append(f"Invoice: {meta['invoice_number']}")
+        if meta.get("credit_note_number"):
+            detail_lines.append(f"Credit note: {meta['credit_note_number']}")
+        if meta.get("product_name"):
+            detail_lines.append(f"Product: {meta['product_name']}")
+        for li in meta.get("line_items") or []:
+            detail_lines.append(
+                f"Line: {li.get('product_name') or li.get('product_id')} × {li['quantity']} @ {currency} {li['unit_price']:,.2f}"
+            )
+        if meta.get("reason"):
+            detail_lines.append(f"Reason: {meta['reason']}")
+        detail_lines.extend([
+            f"Proposed at: {action.proposed_at.strftime('%Y-%m-%d %H:%M UTC') if action.proposed_at else 'Recent'}",
+            f"Policy compliance: {'Verified' if action.policy_compliant else 'Review needed'}",
+        ])
+
         items.append({
             "id": str(action.id),
             "title": action.name,
             "subtitle": action.description or f"Action proposed by {agent.name if agent else 'Autonomous Agent'}",
-            "amount": f"${amount_val:,.2f}",
+            "amount": amt_str,
+            "currency": currency,
+            "vendor_name": meta.get("vendor_name"),
+            "product_name": meta.get("product_name"),
+            "warehouse_name": meta.get("warehouse_name"),
+            "invoice_number": meta.get("invoice_number"),
+            "credit_note_number": meta.get("credit_note_number"),
+            "reason": meta.get("reason"),
+            "line_items": meta.get("line_items") or [],
             "status": status_str,
             "raw_status": raw_status,
             "agent": agent.name if agent else "Autonomous Agent",
             "system": "Enterprise Decision Gate",
             "time": action.proposed_at.strftime("%b %d, %H:%M") if action.proposed_at else "Just now",
             "urgent": amount_val > 2500,
-            "details": [
-                f"Proposed at: {action.proposed_at.strftime('%Y-%m-%d %H:%M UTC') if action.proposed_at else 'Recent'}",
-                "Autonomous spending threshold: $1,000.00",
-                f"Policy compliance: {'Verified' if action.policy_compliant else 'Review needed'}"
-            ],
+            "details": detail_lines,
             "action_data": action.action_data or {}
         })
 

@@ -37,6 +37,125 @@ from packages.erp.validation import ErpValidationError, to_amount, to_uuid
 
 logger = logging.getLogger(__name__)
 
+
+async def enrich_action_details(
+    session: AsyncSession, organization_id: UUID, actions: list
+) -> Dict[UUID, Dict[str, Any]]:
+    """Resolve human-readable names (vendor, product, warehouse, invoice, credit note) and line items."""
+    from packages.database.models.erp.inventory import Warehouse
+    from packages.database.models.erp.purchasing import Vendor
+    from packages.database.models.erp.sales import CreditNote, Invoice
+
+    vendor_ids, product_ids, warehouse_ids, invoice_ids, cn_ids = set(), set(), set(), set(), set()
+
+    def _safe_uuid(val: Any) -> Optional[UUID]:
+        try:
+            return UUID(str(val)) if val else None
+        except (ValueError, TypeError):
+            return None
+
+    for action in actions:
+        data = action.action_data if isinstance(action.action_data, dict) else {}
+        if vid := _safe_uuid(data.get("vendor_id")):
+            vendor_ids.add(vid)
+        if pid := _safe_uuid(data.get("product_id")):
+            product_ids.add(pid)
+        if wid := _safe_uuid(data.get("warehouse_id")):
+            warehouse_ids.add(wid)
+        if iid := _safe_uuid(data.get("invoice_id")):
+            invoice_ids.add(iid)
+        if cid := _safe_uuid(data.get("credit_note_id")):
+            cn_ids.add(cid)
+        for line in data.get("lines") or []:
+            if isinstance(line, dict) and (lpid := _safe_uuid(line.get("product_id"))):
+                product_ids.add(lpid)
+
+    vendors = {}
+    if vendor_ids:
+        rows = await session.execute(
+            select(Vendor.id, Vendor.name).where(Vendor.organization_id == organization_id, Vendor.id.in_(vendor_ids))
+        )
+        vendors = {str(i): n for i, n in rows.all()}
+
+    products = {}
+    if product_ids:
+        rows = await session.execute(
+            select(Product.id, Product.name, Product.sku, Product.currency).where(
+                Product.organization_id == organization_id, Product.id.in_(product_ids)
+            )
+        )
+        products = {str(i): (n, s, (c or "USD").upper()) for i, n, s, c in rows.all()}
+
+    warehouses = {}
+    if warehouse_ids:
+        rows = await session.execute(
+            select(Warehouse.id, Warehouse.name).where(
+                Warehouse.organization_id == organization_id, Warehouse.id.in_(warehouse_ids)
+            )
+        )
+        warehouses = {str(i): n for i, n in rows.all()}
+
+    invoices = {}
+    if invoice_ids:
+        rows = await session.execute(
+            select(Invoice.id, Invoice.invoice_number, Invoice.currency).where(
+                Invoice.organization_id == organization_id, Invoice.id.in_(invoice_ids)
+            )
+        )
+        invoices = {str(i): (num, (c or "USD").upper()) for i, num, c in rows.all()}
+
+    cns = {}
+    if cn_ids:
+        rows = await session.execute(
+            select(CreditNote.id, CreditNote.credit_note_number, CreditNote.currency).where(
+                CreditNote.organization_id == organization_id, CreditNote.id.in_(cn_ids)
+            )
+        )
+        cns = {str(i): (num, (c or "USD").upper()) for i, num, c in rows.all()}
+
+    result: Dict[UUID, Dict[str, Any]] = {}
+    for action in actions:
+        data = action.action_data if isinstance(action.action_data, dict) else {}
+        inv_info = invoices.get(str(data.get("invoice_id") or ""))
+        cn_info = cns.get(str(data.get("credit_note_id") or ""))
+        prod_info = products.get(str(data.get("product_id") or ""))
+        currency = (
+            data.get("currency")
+            or (inv_info[1] if inv_info else None)
+            or (cn_info[1] if cn_info else None)
+            or (prod_info[2] if prod_info else None)
+            or "USD"
+        ).upper()
+
+        line_items = []
+        for line in data.get("lines") or []:
+            if not isinstance(line, dict):
+                continue
+            lp_info = products.get(str(line.get("product_id") or ""))
+            qty = float(line.get("quantity") or 0)
+            price = float(line.get("unit_cost") if line.get("unit_cost") is not None else (line.get("unit_price") or 0))
+            line_items.append({
+                "product_id": line.get("product_id"),
+                "product_name": lp_info[0] if lp_info else line.get("description"),
+                "sku": lp_info[1] if lp_info else None,
+                "quantity": qty,
+                "unit_price": price,
+                "line_total": round(qty * price, 2),
+                "currency": currency,
+            })
+
+        result[action.id] = {
+            "vendor_name": vendors.get(str(data.get("vendor_id") or "")),
+            "product_name": prod_info[0] if prod_info else None,
+            "warehouse_name": warehouses.get(str(data.get("warehouse_id") or "")),
+            "invoice_number": inv_info[0] if inv_info else None,
+            "credit_note_number": cn_info[0] if cn_info else None,
+            "currency": currency,
+            "reason": data.get("reason") or data.get("notes") or action.description,
+            "line_items": line_items,
+        }
+    return result
+
 APPROVAL_THRESHOLD_USD = Decimal("1000.00")
 ENTERED_BY_PERSON = "entered_by_person"
 ALLOWED_APPROVER_ROLES = {"manager", "admin", "owner", "superadmin"}

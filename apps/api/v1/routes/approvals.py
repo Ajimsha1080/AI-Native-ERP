@@ -12,7 +12,7 @@ from sqlalchemy import select, desc
 from packages.database.tenant_context import TenantDB
 from packages.auth.dependencies import CurrentUser, require_role
 from packages.database.models import Action, ActionStatus
-from packages.agents.approval_service import process_approval_decision
+from packages.agents.approval_service import enrich_action_details, process_approval_decision
 
 router = APIRouter(prefix="/approvals", tags=["Approvals"])
 
@@ -26,6 +26,8 @@ class PendingApprovalResponse(BaseModel):
     status: str
     risk_level: str
     reason: Optional[str] = None
+    currency: str = "USD"
+    display_details: Optional[dict] = None
     execution_result: Optional[dict] = None
 
 
@@ -52,12 +54,14 @@ async def list_pending_approvals(
 
     result = await db.execute(q)
     actions = result.scalars().all()
+    enriched = await enrich_action_details(db, current_user.org_id, actions)
 
     items = []
     for a in actions:
         raw_s = str(a.status.value if hasattr(a.status, 'value') else a.status).lower()
         disp_status = "approved" if raw_s in ["approved", "executed"] else ("pending" if raw_s in ["proposed", "approval_required"] else raw_s)
         amount = float(a.estimated_cost or (a.action_data or {}).get("amount", 0.0))
+        meta = enriched.get(a.id, {})
         items.append(
             PendingApprovalResponse(
                 id=a.id,
@@ -66,7 +70,9 @@ async def list_pending_approvals(
                 inputs=a.action_data or {},
                 status=disp_status,
                 risk_level="high" if amount >= 1000.0 else "medium",
-                reason=a.description,
+                reason=meta.get("reason") or a.description,
+                currency=meta.get("currency") or "USD",
+                display_details=meta,
                 execution_result=a.execution_result
             )
         )
