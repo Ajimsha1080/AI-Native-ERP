@@ -270,6 +270,8 @@ async def _answer(
     """Answer from this tenant's documents, within the plan's token budget."""
     await PlanLimitEnforcer.check_token_budget(db, user.org_id)
     engine = await tenant_index.engine_for(db, user.org_id)
+    # Release the open DB transaction/connection before waiting on the AI model.
+    await db.commit()
     started = time.perf_counter()
     response = await run_in_threadpool(
         engine.answer_question, question=question, department_scope=scope, top_k=top_k, tenant_id=str(user.org_id),
@@ -305,7 +307,9 @@ async def search_knowledge(
             "pipeline_stages": rag_res.pipeline_stages
         }
 
-    # 2. Database full-text query fallback
+    # 2. Database full-text query fallback (re-apply tenant context after transaction release)
+    from packages.database.tenant_context import set_tenant_context
+    await set_tenant_context(db, current_user.org_id)
     stmt = (
         select(KnowledgeChunk, KnowledgeDocument)
         .join(KnowledgeDocument, KnowledgeChunk.knowledge_document_id == KnowledgeDocument.id)
