@@ -106,7 +106,13 @@ async def test_phase7_vendor_bills_payments_aging_and_credit_notes():
             json={"credit_note_id": cn_id, "amount": "110.00", "refund_date": date.today().isoformat(), "method": "wire"},
             headers=h1,
         )
-        assert ref_res.status_code == 201
+        # Refunds without an invoice always require a second person (Item 1 rule)
+        assert ref_res.status_code == 202
+        action_id = ref_res.json()["action_id"]
+        h2 = {"Authorization": f"Bearer {await member_token(user_id=uuid4(), org_id=org1, role='admin')}"}
+        app_ref = await client.post(f"/api/v1/approvals/{action_id}/approve", headers=h2)
+        assert app_ref.status_code == 200
+        assert app_ref.json()["status"] == "executed"
 
 
 @pytest.mark.asyncio

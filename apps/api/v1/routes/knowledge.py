@@ -28,6 +28,7 @@ from packages.billing.usage import LLMUsage, record_agent_run, track_llm_usage
 from packages.database.models.knowledge import KnowledgeBaseType
 from packages.rag.pipeline import RAGResponse
 from packages.rag.tenant_index import tenant_index
+from packages.storage import object_store
 
 logger = logging.getLogger("api.knowledge")
 
@@ -54,15 +55,15 @@ class QueryRequest(BaseModel):
 
 @router.get("/documents")
 async def list_documents(current_user: CurrentUser, db: TenantDB):
-    """List the knowledge documents that this member may read."""
+    """List the knowledge documents that this member may read, including indexing status and errors."""
     stmt = (
-        select(Document)
+        select(Document, KnowledgeDocument.status, KnowledgeDocument.processing_error)
+        .outerjoin(KnowledgeDocument, KnowledgeDocument.document_id == Document.id)
         .where(Document.organization_id == current_user.org_id, may_read(current_user))
         .order_by(desc(Document.created_at))
         .limit(50)
     )
     res = await db.execute(stmt)
-    docs = res.scalars().all()
     return [
         {
             "id": str(d.id),
@@ -73,13 +74,15 @@ async def list_documents(current_user: CurrentUser, db: TenantDB):
             "file_size": d.file_size,
             "chunk_count": d.chunk_count,
             "is_indexed": d.is_indexed,
+            "status": kd_status or ("indexed" if d.is_indexed else "pending"),
+            "processing_error": kd_error,
             "created_at": d.created_at,
         }
-        for d in docs
+        for d, kd_status, kd_error in res.all()
     ]
 
 
-@router.post("/upload")
+@router.post("/upload", status_code=status.HTTP_202_ACCEPTED)
 async def upload_document(
     file: UploadFile,
     current_user: CurrentUser,
@@ -90,9 +93,9 @@ async def upload_document(
     _: None = Depends(require_role("owner", "admin", "manager")),
 ):
     """
-    Upload a document (PDF, Word, Excel, image, or any text format such as TXT, CSV, MD) and index its text.
+    Upload a document and queue parsing, OCR, chunking, and embedding on Celery.
 
-    `access_level` is the department that may read it, or "global" for the whole organization.
+    Stores the original bytes in tenant-isolated object storage (never shared disk).
     """
     department = normalize_department(access_level)
     allowed = current_user.readable_departments
@@ -105,6 +108,8 @@ async def upload_document(
         raise HTTPException(
             status_code=413, detail=f"The file is larger than {settings.max_upload_size // (1024 * 1024)} MB."
         )
+    if not file_bytes:
+        raise HTTPException(status_code=422, detail="The uploaded file is empty.")
     filename = (file.filename or "uploaded_document")[-200:]
     doc_title = (name or filename)[:255]
     extension = os.path.splitext(filename.lower())[1]
@@ -113,20 +118,12 @@ async def upload_document(
             status_code=415, detail="Unsupported file type. Upload a PDF, Word (.docx), Excel (.xlsx), image or text file."
         )
 
-    # 1. Extract text and semantic chunks
     await PlanLimitEnforcer.check_token_budget(db, current_user.org_id)
-    started = time.perf_counter()
-    with track_llm_usage() as usage:
-        try:
-            raw_text = await run_in_threadpool(document_parser.extract_text, file_bytes, filename)
-        except UnsupportedDocumentError as exc:
-            raise HTTPException(status_code=415, detail=str(exc)) from exc
-    chunks = document_parser.chunk_text(raw_text, chunk_size=500, overlap=50)
-    if not chunks:
-        raise HTTPException(status_code=422, detail="No readable text was found in this file. If it is a scan, try a sharper one.")
 
-    # 2. Persist Document record
     doc_id = uuid.uuid4()
+    storage_key = object_store.build_tenant_key(current_user.org_id, doc_id, filename)
+    await run_in_threadpool(object_store.put_bytes, storage_key, file_bytes, file.content_type)
+
     cat_enum = DocumentCategory.OTHER
     if category in {c.value for c in DocumentCategory}:
         cat_enum = DocumentCategory(category)
@@ -142,24 +139,24 @@ async def upload_document(
         name=doc_title,
         slug=f"{doc_title.lower().replace(' ', '-')[:60]}-{doc_id.hex[:12]}",
         file_name=filename,
+        storage_type="s3" if object_store._use_s3() else "local",
+        storage_path=storage_key,
         file_size=len(file_bytes),
         file_extension=extension[:20],
         mime_type=(file.content_type or "application/octet-stream")[:100],
-        # Only the text is kept, so it can be indexed again; the original file is not stored
-        extracted_text=raw_text.replace("\x00", ""),
-        chunk_count=len(chunks),
+        extracted_text=None,
+        chunk_count=0,
+        is_indexed=False,
         category=cat_enum,
         access_level=department,
-        status=DocumentStatus.APPROVED,
+        status=DocumentStatus.DRAFT,
     )
     db.add(new_doc)
     await db.flush()
 
-    # 3. Persist KnowledgeDocument
     kb_stmt = select(KnowledgeBase).where(KnowledgeBase.organization_id == current_user.org_id).limit(1)
     kb = (await db.execute(kb_stmt)).scalars().first()
     if kb is None:
-        # Two first uploads at the same time: the loser of the insert uses the winner's row
         await db.execute(
             insert(KnowledgeBase)
             .values(
@@ -175,80 +172,79 @@ async def upload_document(
         knowledge_base_id=kb.id,
         document_id=new_doc.id,
         title=doc_title,
-        status="processing",
-        chunk_count=len(chunks),
+        status="pending",
+        is_indexed=False,
+        chunk_count=0,
     )
     db.add(kd)
-    await db.flush()
-
-    # 4. Generate Embeddings with exponential backoff & store model/dimension per chunk
-    chunk_texts = [c.content for c in chunks]
-
-    try:
-        with track_llm_usage() as embedding_usage:
-            embeddings = await run_in_threadpool(embedding_service.embed_documents, chunk_texts)
-        usage.add(embedding_usage.input_tokens, embedding_usage.output_tokens, embedding_usage.cost_usd)
-    except Exception as exc:
-        kd.status = "failed"
-        kd.is_indexed = False
-        kd.processing_error = f"Embedding generation failed: {type(exc).__name__}"
-        new_doc.status = DocumentStatus.REJECTED
-        await db.commit()
-        logger.exception("Embedding of document %s failed", doc_id)
-        raise HTTPException(status_code=503, detail="Embedding provider unavailable for indexing.") from exc
-
-    for idx, (c, emb) in enumerate(zip(chunks, embeddings)):
-        chunk_uid = uuid.uuid4()
-        kc = KnowledgeChunk(
-            id=chunk_uid,
-            knowledge_document_id=kd.id,
-            document_id=new_doc.id,
-            chunk_index=c.chunk_index,
-            chunk_number=idx + 1,
-            content=c.content,
-            embedding=emb,
-            embedding_model=settings.embedding_model,
-            embedding_dimension=settings.embedding_dimension,
-            meta_data={"department": department},
-        )
-        db.add(kc)
-
-    kd.status = "indexed"
-    kd.is_indexed = True
-
-    new_doc.is_indexed = True
-    kd.index_time = utc_now()
-
-    # 5. Record Audit Event
-    audit_ev = AuditEvent(
-        organization_id=current_user.org_id,
-        user_id=current_user.user_id,
-        user_role=current_user.role,
-        document_id=new_doc.id,
-        document_name=doc_title,
-        event_type=AuditEventType.DOCUMENT_UPLOAD,
-        event_name=f"Document Indexed for RAG: {doc_title}"[:255],
-        description=f"Uploaded '{doc_title}' ({len(file_bytes)} bytes). Generated {len(chunks)} vector chunks.",
-        result="success"
-    )
-    db.add(audit_ev)
-
     await db.commit()
-    await db.refresh(new_doc)
-    if usage.total_tokens:
-        await record_agent_run(
-            current_user.org_id, current_user.user_id, "knowledge_indexing", f"Index '{doc_title}'", None, usage,
-            int((time.perf_counter() - started) * 1000),
-        )
+
+    from apps.worker.tasks.knowledge import process_document_task
+
+    task = process_document_task.delay(
+        organization_id=str(current_user.org_id),
+        document_id=str(new_doc.id),
+        knowledge_document_id=str(kd.id),
+        storage_key=storage_key,
+        file_name=filename,
+        department=department,
+        user_id=str(current_user.user_id),
+    )
 
     return {
         "ok": True,
         "document_id": str(new_doc.id),
+        "knowledge_document_id": str(kd.id),
         "name": new_doc.name,
-        "chunks_indexed": len(chunks),
         "department_scope": department,
-        "vector_store": "PostgreSQL with in-memory hybrid search",
-        "status": "indexed"
+        "status": "pending",
+        "task_id": getattr(task, "id", None),
+    }
+
+
+@router.post("/documents/{document_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+async def retry_document_indexing(
+    document_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: TenantDB,
+    _: None = Depends(require_role("owner", "admin", "manager")),
+):
+    """Re-queue parsing, OCR, and embedding for a failed or pending document."""
+    doc = (
+        await db.execute(
+            select(Document).where(
+                Document.id == document_id, Document.organization_id == current_user.org_id, may_read(current_user)
+            )
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    kd = (
+        await db.execute(select(KnowledgeDocument).where(KnowledgeDocument.document_id == doc.id))
+    ).scalar_one_or_none()
+    if kd is None or not doc.storage_path:
+        raise HTTPException(status_code=400, detail="Original uploaded file is not available for retry.")
+    kd.status = "pending"
+    kd.processing_error = None
+    doc.status = DocumentStatus.DRAFT
+    await db.commit()
+
+    from apps.worker.tasks.knowledge import process_document_task
+
+    task = process_document_task.delay(
+        organization_id=str(current_user.org_id),
+        document_id=str(doc.id),
+        knowledge_document_id=str(kd.id),
+        storage_key=doc.storage_path,
+        file_name=doc.file_name,
+        department=doc.access_level or GLOBAL,
+        user_id=str(current_user.user_id),
+    )
+    return {
+        "ok": True,
+        "document_id": str(doc.id),
+        "status": "pending",
+        "task_id": getattr(task, "id", None),
     }
 
 
@@ -360,6 +356,7 @@ async def delete_document(
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found")
     name = document.name
+    storage_key = document.storage_path
     await db.execute(delete(Document).where(Document.id == document_id))
     db.add(
         AuditEvent(
@@ -374,3 +371,5 @@ async def delete_document(
         )
     )
     await db.commit()
+    if storage_key:
+        await run_in_threadpool(object_store.delete_object, storage_key)

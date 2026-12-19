@@ -34,6 +34,7 @@ celery_app = Celery(
         "apps.worker.tasks.data",
         "apps.worker.tasks.health",
         "apps.worker.tasks.imports",
+        "apps.worker.tasks.knowledge",
         "apps.worker.tasks.notifications",
         "apps.worker.tasks.reports",
         "apps.worker.tasks.tools",

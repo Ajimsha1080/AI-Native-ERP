@@ -77,6 +77,8 @@ class Settings(BaseSettings):
 
     # Storage
     storage_type: str = "local"  # local, s3, azure_blob
+    s3_bucket: str = ""
+    s3_region: str = "us-east-1"
     vector_store_type: str = "pgvector"  # options: pgvector
 
     # CORS
