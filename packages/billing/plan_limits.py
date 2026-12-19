@@ -131,7 +131,14 @@ class PlanLimitEnforcer:
     async def check_token_budget(
         cls, session: AsyncSession, organization_id: UUID, tokens_requested: int = 1
     ) -> None:
-        """Raises 402 if the subscription is suspended or today's tokens are used up."""
+        """Raises 402 if the subscription is suspended or today's tokens are used up.
+
+        Acquires a row-level lock on the Organization row so parallel requests for the
+        same tenant cannot both read the same balance and exceed the daily limit.
+        """
+        await session.execute(
+            select(Organization.id).where(Organization.id == organization_id).with_for_update()
+        )
         details = await cls.get_org_plan_details(session, organization_id)
         if details["is_gated"]:
             raise PlanLimitExceededError(

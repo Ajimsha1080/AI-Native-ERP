@@ -10,6 +10,8 @@ from typing import Optional
 
 from packages.ai.tts_service import tts_service
 from packages.auth.dependencies import CurrentUser
+from packages.billing.plan_limits import PlanLimitEnforcer
+from packages.database.tenant_context import TenantDB
 
 router = APIRouter(prefix="/tts", tags=["Text-to-Speech (TTS)"])
 
@@ -35,9 +37,11 @@ async def list_voices():
 async def speak_post(
     req: TTSRequest,
     current_user: CurrentUser,
+    db: TenantDB,
 ):
     """
     Synthesizes and streams audio/mpeg speech from JSON payload.
+    Enforces the tenant's daily token budget before streaming.
     """
     clean_text = tts_service.sanitize_text(req.text)
     if not clean_text:
@@ -45,6 +49,10 @@ async def speak_post(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Provided text does not contain vocalizable content."
         )
+
+    estimated_tokens = max(1, len(clean_text) // 4)
+    await PlanLimitEnforcer.check_token_budget(db, current_user.org_id, tokens_requested=estimated_tokens)
+    await db.commit()
 
     return StreamingResponse(
         tts_service.stream_speech(text=clean_text, voice=req.voice, rate=req.rate or "+0%", pitch=req.pitch or "+0Hz"),
