@@ -93,6 +93,27 @@ def validate_stripe_configuration() -> None:
             )
 
 
+def _plan_from_price_id(price_id: Optional[str]) -> Optional[str]:
+    if not price_id:
+        return None
+    if settings.stripe_price_id_pro and price_id == settings.stripe_price_id_pro:
+        return "pro"
+    if settings.stripe_price_id_enterprise and price_id == settings.stripe_price_id_enterprise:
+        return "enterprise"
+    return None
+
+
+def _extract_subscription_price_id(data_object: Dict[str, Any]) -> Optional[str]:
+    items = (data_object.get("items") or {}).get("data") or []
+    if items and isinstance(items[0], dict):
+        price = items[0].get("price")
+        if isinstance(price, dict):
+            return price.get("id")
+        if isinstance(price, str):
+            return price
+    return None
+
+
 class StripeBillingClient:
 
     @staticmethod
@@ -131,19 +152,52 @@ class StripeBillingClient:
             settings.stripe_price_id_pro if plan == "pro" else settings.stripe_price_id_enterprise
         )
 
+        # Look up existing Stripe customer/subscription so we reuse the customer and
+        # modify an active subscription in place instead of creating a duplicate.
+        cust_id: Optional[str] = None
+        active_sub_id: Optional[str] = None
+        async with AsyncSessionLocal() as db:
+            org = await db.get(Organization, organization_id)
+            if org and org.settings:
+                cust_id = org.settings.get("stripe_customer_id")
+                sub_status = org.settings.get("subscription_status")
+                if sub_status in ("active", "trialing", "past_due"):
+                    active_sub_id = org.settings.get("stripe_subscription_id")
+
+        if active_sub_id:
+            sub = await asyncio.to_thread(stripe.Subscription.retrieve, active_sub_id)
+            sub_items = (sub.get("items") or {}).get("data") or []
+            if sub_items:
+                item_id = sub_items[0]["id"]
+                await asyncio.to_thread(
+                    stripe.Subscription.modify,
+                    active_sub_id,
+                    items=[{"id": item_id, "price": price_id}],
+                    proration_behavior="create_prorations",
+                    metadata={"organization_id": str(organization_id), "plan": plan},
+                )
+                return {
+                    "subscription_id": active_sub_id,
+                    "updated_in_place": True,
+                    "url": success_url,
+                }
+
+        create_kwargs: Dict[str, Any] = {
+            "payment_method_types": ["card"],
+            "line_items": [{"price": price_id, "quantity": 1}],
+            "mode": "subscription",
+            "success_url": success_url + ("&" if "?" in success_url else "?") + "session_id={CHECKOUT_SESSION_ID}",
+            "cancel_url": cancel_url,
+            "client_reference_id": str(organization_id),
+            "metadata": {"organization_id": str(organization_id), "plan": plan},
+            "subscription_data": {"metadata": {"organization_id": str(organization_id), "plan": plan}},
+        }
+        if cust_id:
+            create_kwargs["customer"] = cust_id
+
         # Async-safe Stripe call
-        session = await asyncio.to_thread(
-            stripe.checkout.Session.create,
-            payment_method_types=["card"],
-            line_items=[{"price": price_id, "quantity": 1}],
-            mode="subscription",
-            success_url=success_url + ("&" if "?" in success_url else "?") + "session_id={CHECKOUT_SESSION_ID}",
-            cancel_url=cancel_url,
-            client_reference_id=str(organization_id),
-            metadata={"organization_id": str(organization_id), "plan": plan},
-            subscription_data={"metadata": {"organization_id": str(organization_id), "plan": plan}},
-        )
-        return {"session_id": session.id, "url": session.url}
+        session = await asyncio.to_thread(stripe.checkout.Session.create, **create_kwargs)
+        return {"session_id": session.id, "url": session.url, "updated_in_place": False}
 
     @staticmethod
     async def create_portal_session(
@@ -294,6 +348,7 @@ class StripeBillingClient:
 
         event_id = event_dict.get("id")
         event_type = event_dict.get("type")
+        event_created = event_dict.get("created")
         data_object = event_dict.get("data", {}).get("object", {})
 
         async with AsyncSessionLocal() as session:
@@ -327,23 +382,44 @@ class StripeBillingClient:
                     await set_tenant_context(session, org.id)
                 return org
 
+            def _should_ignore(org: Organization, event_sub_id: Optional[str]) -> Optional[str]:
+                org_settings = org.settings or {}
+                current_sub_id = org_settings.get("stripe_subscription_id")
+                if current_sub_id and event_sub_id and event_sub_id != current_sub_id:
+                    return "ignored_other_subscription"
+                last_created = org_settings.get("last_stripe_event_created")
+                if (
+                    event_created is not None
+                    and last_created is not None
+                    and int(event_created) < int(last_created)
+                ):
+                    return "ignored_out_of_order"
+                return None
+
+            def _record_event_ts(org_settings: Dict[str, Any]) -> None:
+                if event_created is not None:
+                    prev = org_settings.get("last_stripe_event_created")
+                    if prev is None or int(event_created) >= int(prev):
+                        org_settings["last_stripe_event_created"] = int(event_created)
+
             # 1. Checkout completed
             if event_type == "checkout.session.completed":
                 org_id_str = data_object.get("metadata", {}).get("organization_id") or data_object.get("client_reference_id")
                 cust_id = data_object.get("customer")
-                plan = data_object.get("metadata", {}).get("plan", "pro")
                 sub_id = data_object.get("subscription")
+                plan = _plan_from_price_id(_extract_subscription_price_id(data_object)) or data_object.get("metadata", {}).get("plan", "pro")
 
                 org = await _find_org(org_id_str, cust_id)
                 if org:
-                    org.plan = plan
                     org_settings = dict(org.settings or {})
+                    org.plan = plan
                     if cust_id:
                         org_settings["stripe_customer_id"] = cust_id
                     if sub_id:
                         org_settings["stripe_subscription_id"] = sub_id
                     org_settings["subscription_status"] = "active"
                     org_settings.pop("past_due_since", None)
+                    _record_event_ts(org_settings)
                     org.settings = org_settings
 
                     audit = AuditEvent(
@@ -359,45 +435,72 @@ class StripeBillingClient:
             elif event_type == "customer.subscription.updated":
                 org_id_str = data_object.get("metadata", {}).get("organization_id")
                 cust_id = data_object.get("customer")
+                sub_id = data_object.get("id")
                 sub_status = data_object.get("status", "active")
-                plan = data_object.get("metadata", {}).get("plan")
+                plan = _plan_from_price_id(_extract_subscription_price_id(data_object)) or data_object.get("metadata", {}).get("plan")
 
                 org = await _find_org(org_id_str, cust_id)
                 if org:
-                    if plan and sub_status == "active":
+                    ignore_reason = _should_ignore(org, sub_id)
+                    if ignore_reason:
+                        if event_id:
+                            session.add(ProcessedStripeEvent(id=event_id, event_type=event_type or "unknown", payload=data_object))
+                            await session.commit()
+                        return {"status": ignore_reason, "event_id": event_id, "event_type": event_type}
+
+                    if plan and sub_status in ("active", "trialing"):
                         org.plan = plan
                     elif sub_status in ("canceled", "unpaid"):
                         org.plan = "free"
 
                     org_settings = dict(org.settings or {})
                     org_settings["subscription_status"] = sub_status
-                    if sub_status == "active":
+                    if sub_id:
+                        org_settings["stripe_subscription_id"] = sub_id
+                    if sub_status in ("active", "trialing"):
                         org_settings.pop("past_due_since", None)
+                    _record_event_ts(org_settings)
                     org.settings = org_settings
 
             # 3. Invoice paid
             elif event_type == "invoice.paid":
                 cust_id = data_object.get("customer")
+                sub_id = data_object.get("subscription")
                 org_id_str = data_object.get("subscription_details", {}).get("metadata", {}).get("organization_id")
                 org = await _find_org(org_id_str, cust_id)
                 if org:
+                    ignore_reason = _should_ignore(org, sub_id)
+                    if ignore_reason:
+                        if event_id:
+                            session.add(ProcessedStripeEvent(id=event_id, event_type=event_type or "unknown", payload=data_object))
+                            await session.commit()
+                        return {"status": ignore_reason, "event_id": event_id, "event_type": event_type}
                     org_settings = dict(org.settings or {})
                     org_settings["subscription_status"] = "active"
                     org_settings.pop("past_due_since", None)
+                    _record_event_ts(org_settings)
                     org.settings = org_settings
 
             # 4. Payment failed (dunning flow with 7-day grace period)
             elif event_type == "invoice.payment_failed":
                 cust_id = data_object.get("customer")
+                sub_id = data_object.get("subscription")
                 inv_id = data_object.get("id")
                 org_id_str = data_object.get("subscription_details", {}).get("metadata", {}).get("organization_id")
 
                 org = await _find_org(org_id_str, cust_id)
                 if org:
+                    ignore_reason = _should_ignore(org, sub_id)
+                    if ignore_reason:
+                        if event_id:
+                            session.add(ProcessedStripeEvent(id=event_id, event_type=event_type or "unknown", payload=data_object))
+                            await session.commit()
+                        return {"status": ignore_reason, "event_id": event_id, "event_type": event_type}
                     org_settings = dict(org.settings or {})
                     org_settings["subscription_status"] = "past_due"
                     if "past_due_since" not in org_settings:
                         org_settings["past_due_since"] = datetime.now(timezone.utc).isoformat()
+                    _record_event_ts(org_settings)
                     org.settings = org_settings
 
                     audit = AuditEvent(
@@ -412,13 +515,21 @@ class StripeBillingClient:
             # 5. Subscription deleted (terminated)
             elif event_type == "customer.subscription.deleted":
                 cust_id = data_object.get("customer")
+                sub_id = data_object.get("id")
                 org_id_str = data_object.get("metadata", {}).get("organization_id")
                 org = await _find_org(org_id_str, cust_id)
                 if org:
+                    ignore_reason = _should_ignore(org, sub_id)
+                    if ignore_reason:
+                        if event_id:
+                            session.add(ProcessedStripeEvent(id=event_id, event_type=event_type or "unknown", payload=data_object))
+                            await session.commit()
+                        return {"status": ignore_reason, "event_id": event_id, "event_type": event_type}
                     org.plan = "free"
                     org_settings = dict(org.settings or {})
                     org_settings["subscription_status"] = "canceled"
                     org_settings.pop("past_due_since", None)
+                    _record_event_ts(org_settings)
                     org.settings = org_settings
 
                     audit = AuditEvent(
@@ -426,7 +537,7 @@ class StripeBillingClient:
                         event_type=AuditEventType.BILLING_UPDATE,
                         event_name="Subscription Terminated",
                         description="Subscription deleted in Stripe. Downgraded to free tier.",
-                        meta_data={"subscription_id": data_object.get("id")},
+                        meta_data={"subscription_id": sub_id},
                     )
                     session.add(audit)
 

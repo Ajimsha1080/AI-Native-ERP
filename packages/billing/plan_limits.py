@@ -93,7 +93,11 @@ class PlanLimitEnforcer:
                     is_gated = True
             else:
                 in_grace_period = True
-        elif sub_status in ("canceled", "unpaid"):
+        elif sub_status == "canceled":
+            # A cancelled subscriber drops back to the normal Free plan, including its AI allowance.
+            plan = "free"
+            is_gated = False
+        elif sub_status == "unpaid":
             plan = "free"
             is_gated = True
 
