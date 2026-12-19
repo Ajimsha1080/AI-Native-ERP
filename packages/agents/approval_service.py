@@ -309,11 +309,13 @@ async def execute_tool_action(
         }
 
     if tool_name == "create_purchase_order":
+        po_currency = (inputs.get("currency") or "USD").upper()
         po = await PurchasingRepository(session).create_purchase_order(
             organization_id=organization_id,
             vendor_id=to_uuid(_required(inputs, "vendor_id"), "Vendor"),
             po_number=f"PO-{date.today():%Y%m%d}-{uuid4().hex[:8].upper()}",
             order_date=date.today(),
+            currency=po_currency,
             lines=[
                 {
                     "product_id": to_uuid(_required(l, "product_id"), "Product"),
@@ -327,7 +329,7 @@ async def execute_tool_action(
         )
         po.status = POStatus.SENT  # The approval of this action is the approval of the order
         po.approved_at = utc_now()
-        return {"po_id": str(po.id), "po_number": po.po_number, "status": po.status.value}
+        return {"po_id": str(po.id), "po_number": po.po_number, "status": po.status.value, "currency": po.currency}
 
     if tool_name in ("record_payment", "process_payment"):
         invoice_id = to_uuid(_required(inputs, "invoice_id"), "Invoice")
