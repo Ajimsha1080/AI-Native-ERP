@@ -153,11 +153,11 @@ resource "aws_route_table_association" "public_2" {
   route_table_id = aws_route_table.public.id
 }
 
-# NAT Gateway for Outbound Internet from App Subnets (Stripe API, OpenAI API)
+# One NAT Gateway per Availability Zone for HA outbound internet (Stripe, AI APIs, SMTP)
 resource "aws_eip" "nat" {
   domain = "vpc"
   tags = {
-    Name = "${var.environment}-nat-eip"
+    Name = "${var.environment}-nat-eip-az1"
   }
 }
 
@@ -166,7 +166,25 @@ resource "aws_nat_gateway" "nat" {
   subnet_id     = aws_subnet.public_1.id
 
   tags = {
-    Name = "${var.environment}-nat-gw"
+    Name = "${var.environment}-nat-gw-az1"
+  }
+
+  depends_on = [aws_internet_gateway.igw]
+}
+
+resource "aws_eip" "nat_2" {
+  domain = "vpc"
+  tags = {
+    Name = "${var.environment}-nat-eip-az2"
+  }
+}
+
+resource "aws_nat_gateway" "nat_2" {
+  allocation_id = aws_eip.nat_2.id
+  subnet_id     = aws_subnet.public_2.id
+
+  tags = {
+    Name = "${var.environment}-nat-gw-az2"
   }
 
   depends_on = [aws_internet_gateway.igw]
@@ -181,7 +199,20 @@ resource "aws_route_table" "app_private" {
   }
 
   tags = {
-    Name = "${var.environment}-app-private-rt"
+    Name = "${var.environment}-app-private-rt-az1"
+  }
+}
+
+resource "aws_route_table" "app_private_2" {
+  vpc_id = aws_vpc.main.id
+
+  route {
+    cidr_block     = "0.0.0.0/0"
+    nat_gateway_id = aws_nat_gateway.nat_2.id
+  }
+
+  tags = {
+    Name = "${var.environment}-app-private-rt-az2"
   }
 }
 
@@ -192,7 +223,7 @@ resource "aws_route_table_association" "app_1" {
 
 resource "aws_route_table_association" "app_2" {
   subnet_id      = aws_subnet.app_2.id
-  route_table_id = aws_route_table.app_private.id
+  route_table_id = aws_route_table.app_private_2.id
 }
 
 # ------------------------------------------------------------------------------
