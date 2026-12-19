@@ -16,6 +16,7 @@ import numpy as np
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.config.settings import settings
 from packages.database.models import Document, KnowledgeChunk, KnowledgeDocument
 from packages.rag.graph_rag import GraphRAGEngine
 from packages.rag.pipeline import AdvancedRAGEngine
@@ -45,7 +46,12 @@ class TenantIndex:
             query.select_from(KnowledgeChunk)
             .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.knowledge_document_id)
             .join(Document, Document.id == KnowledgeDocument.document_id)
-            .where(Document.organization_id == organization_id, KnowledgeDocument.is_indexed == True)  # noqa: E712
+            .where(
+                Document.organization_id == organization_id,
+                KnowledgeDocument.is_indexed == True,  # noqa: E712
+                KnowledgeChunk.embedding_model == settings.embedding_model,
+                KnowledgeChunk.embedding_dimension == settings.embedding_dimension,
+            )
         )
 
     async def engine_for(self, session: AsyncSession, organization_id: UUID) -> AdvancedRAGEngine:
