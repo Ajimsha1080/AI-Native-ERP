@@ -345,11 +345,26 @@ class TenantKnowledgeGraph:
             if clean in self._nodes.get(tenant_id, {}):
                 return self._nodes[tenant_id][clean]
 
-            # Try substring match
-            for indexed_name, nid in tenant_names.items():
-                if clean in indexed_name or indexed_name in clean:
-                    return self.get_node(nid, tenant_id)
+            # Match only exact whole-name or whole-identifier aliases (no partial substring matches)
+            clean_norm = re.sub(r"\s+", "_", clean)
+            if clean_norm in tenant_names:
+                return self.get_node(tenant_names[clean_norm], tenant_id)
             return None
+
+    def find_nodes_in_query(self, query: str, tenant_id: str) -> List[EntityNode]:
+        """Return nodes whose full indexed name or identifier appears as a whole phrase in query."""
+        with self._lock:
+            self._ensure_tenant(tenant_id)
+            q_upper = query.upper()
+            found: Dict[str, EntityNode] = {}
+            for indexed_name, nid in self._name_index[tenant_id].items():
+                if len(indexed_name) < 3:
+                    continue
+                if re.search(rf"(?<![\w-]){re.escape(indexed_name)}(?![\w-])", q_upper):
+                    node = self.get_node(nid, tenant_id)
+                    if node:
+                        found[node.id] = node
+            return list(found.values())
 
     def get_neighbors(
         self,
@@ -651,6 +666,22 @@ class GraphRAGEngine:
                 term_list.append(clean)
 
         subgraph = self.kg.query_subgraph_by_terms(term_list, tenant_str, max_hops=max_hops)
+        # Also match multi-word entity names appearing as whole phrases in the query
+        mentioned = self.kg.find_nodes_in_query(query, tenant_str)
+        if mentioned:
+            merged_nodes = {n.id: n for n in subgraph.nodes}
+            merged_edges = {e.id: e for e in subgraph.edges}
+            for node in mentioned:
+                sub = self.kg.get_neighbors(node.id, tenant_str, max_depth=max_hops)
+                for n in sub.nodes:
+                    merged_nodes[n.id] = n
+                for e in sub.edges:
+                    merged_edges[e.id] = e
+            subgraph = SubGraph(
+                tenant_id=tenant_str,
+                nodes=list(merged_nodes.values()),
+                edges=list(merged_edges.values()),
+            )
 
         # Collect chunk IDs linked to the connected nodes and edges
         connected_chunk_ids: Set[str] = set()
