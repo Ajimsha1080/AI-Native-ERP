@@ -1,6 +1,6 @@
 """Organization schemas."""
 
-from typing import Optional, Dict, Any, List
+from typing import Optional
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from datetime import date, datetime
 from decimal import Decimal

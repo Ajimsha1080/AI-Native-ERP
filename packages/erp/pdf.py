@@ -1,6 +1,6 @@
 """Minimal pure-Python PDF 1.4 generator for invoices."""
 
-from typing import Iterable, Tuple
+from typing import Iterable
 
 
 def _escape_pdf_text(text: str) -> str:

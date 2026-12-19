@@ -9,8 +9,7 @@ Provides unified interface across 100+ LLMs:
 - Multi-tenant cost and token accounting
 """
 
-import os
-from typing import Dict, Any, List, Optional, Union
+from typing import Dict, Any, List, Optional
 import structlog
 
 from packages.billing.usage import add_llm_response

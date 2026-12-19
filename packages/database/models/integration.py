@@ -1,16 +1,13 @@
-from typing import List, Optional
-from datetime import datetime
 from sqlalchemy import (
-    Float,
     Column, String, Text, Integer, Boolean, DateTime, JSON,
-    ForeignKey, Index, Enum as SQLEnum, Table, UniqueConstraint, CheckConstraint
+    ForeignKey, Index, UniqueConstraint, CheckConstraint
 )
 from sqlalchemy.orm import relationship
 from enum import Enum
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from uuid import uuid4
 
-from .base import TenantIDMixin, Base, EnumCol, utc_now
+from .base import Base, EnumCol, utc_now
 from packages.security.encryption import EncryptedJSON, EncryptedString
 
 

@@ -11,10 +11,8 @@ Create Date: 2026-10-15
 """
 
 from alembic import op
-import sqlalchemy as sa
 from sqlalchemy import text
 from packages.database.models.base import Base
-import packages.database.models  # registers all mappers
 from packages.database.core import get_rls_tables
 
 # revision identifiers, used by Alembic

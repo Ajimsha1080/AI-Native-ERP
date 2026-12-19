@@ -16,7 +16,7 @@ from packages.database.models.erp.accounting import (
 )
 from packages.erp.validation import ErpValidationError
 from packages.erp.repositories.accounting_repo import (
-    AccountingRepository, JournalImbalanceError
+    AccountingRepository
 )
 
 

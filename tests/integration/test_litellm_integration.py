@@ -10,11 +10,11 @@ Tests:
 """
 
 import pytest
-from unittest.mock import MagicMock, AsyncMock, patch
+from unittest.mock import AsyncMock, patch
 from pydantic import BaseModel
 
 from packages.config.settings import settings
-from packages.ai.litellm_gateway import LiteLLMGateway, litellm_gateway
+from packages.ai.litellm_gateway import LiteLLMGateway
 from packages.rag.llm_service import LLMGateway
 
 

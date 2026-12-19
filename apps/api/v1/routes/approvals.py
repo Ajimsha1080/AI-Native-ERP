@@ -3,10 +3,9 @@ Approvals REST API routes for human-in-the-loop agent actions.
 Unified on Action + Approval enterprise governance flow.
 """
 
-from typing import List, Optional, Dict, Any
+from typing import List, Optional
 from uuid import UUID
-from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, desc
 

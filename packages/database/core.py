@@ -7,7 +7,7 @@ and health diagnostics.
 """
 
 from contextlib import contextmanager, asynccontextmanager
-from typing import Any, AsyncGenerator, Dict, Generator, List, Optional
+from typing import Any, AsyncGenerator, Dict, Generator, List
 import time
 import os
 import sys
@@ -275,7 +275,6 @@ def get_rls_tables() -> List[str]:
     (excluding the top-level 'organizations' entity itself).
     """
     from .models.base import Base
-    import packages.database.models  # Ensure all model tables are registered in metadata
     rls_tables = set()
     for table_name, table in Base.metadata.tables.items():
         if "organization_id" in table.columns and table_name != "organizations":

@@ -4,7 +4,7 @@ from uuid import uuid4
 from sqlalchemy import text, select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
-from tests.conftest import APP_DB_URL, ASYNC_TEST_DB_URL
+from tests.conftest import APP_DB_URL
 from packages.database.tenant_context import set_tenant_context
 from packages.database.models import Organization
 from packages.database.models.erp.inventory import Product
@@ -146,8 +146,7 @@ async def test_set_tenant_context_postgresql_failure_raises_and_alerts():
 
     org_id = uuid4()
     async with session_factory() as session:
-        from unittest.mock import patch, AsyncMock
-        mock_logger = AsyncMock()
+        from unittest.mock import patch
 
         # Simulate execution failure on PostgreSQL connection
         with patch.object(session, "execute", side_effect=Exception("Database connection lost")), \

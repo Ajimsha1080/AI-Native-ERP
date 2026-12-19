@@ -9,7 +9,6 @@ import uuid
 import secrets
 import string
 from typing import List, Optional, Dict, Any
-from datetime import datetime, timedelta
 from email_validator import validate_email, EmailNotValidError
 from fastapi import HTTPException, status
 from packages.config import get_settings
@@ -249,7 +248,6 @@ def generate_secure_filename(original_filename: str) -> str:
         str: Secure filename
     """
     import os
-    import time
     
     # Sanitize the original filename
     sanitized = sanitize_filename(original_filename)

@@ -1,14 +1,14 @@
 """Agent-related schemas."""
 
 from typing import Any, List, Literal, Optional
-from pydantic import BaseModel, Field, ConfigDict, HttpUrl
+from pydantic import BaseModel, Field, ConfigDict
 from datetime import datetime
 from uuid import UUID
 
 from packages.database.models.agent import AgentStatus, AgentType
 from packages.database.models.tool import ToolCategory, ToolPermissionLevel
 
-from .base import UUIDResponse, PaginationParams, PaginatedResponse
+from .base import UUIDResponse
 
 
 class AgentCreate(BaseModel):

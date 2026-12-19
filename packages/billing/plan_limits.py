@@ -10,7 +10,7 @@ Handles grace period checks (7-day grace period for past_due) and feature gating
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict
 from uuid import UUID
 from fastapi import HTTPException, status
 from sqlalchemy import func, select

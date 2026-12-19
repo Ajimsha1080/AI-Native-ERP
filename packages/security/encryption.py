@@ -6,7 +6,7 @@ import json
 import os
 from typing import Any, Optional
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy.types import TypeDecorator, String, Text
+from sqlalchemy.types import TypeDecorator, Text
 from packages.config import get_settings
 
 settings = get_settings()

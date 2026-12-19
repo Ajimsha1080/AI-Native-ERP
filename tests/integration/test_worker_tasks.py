@@ -2,18 +2,15 @@ import pytest
 import os
 from uuid import uuid4
 from datetime import datetime, timezone, timedelta
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import patch, AsyncMock
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
-from sqlalchemy import select
 
 from tests.conftest import ASYNC_TEST_DB_URL, member_token
-from packages.database.tenant_context import set_tenant_context
 from packages.database.models import (
-    Organization, User, Agent, Workflow, WorkflowExecution, Integration, IntegrationConnection, AuditEvent
+    Organization, User, Agent, Workflow, WorkflowExecution, Integration, IntegrationConnection
 )
 from packages.database.models.erp.agent_runs import AgentRun
 from apps.worker.tasks.notifications import (
-    _dispatch_smtp_sync,
     send_verification_email_task,
     send_password_reset_email_task,
     send_alerts_task,

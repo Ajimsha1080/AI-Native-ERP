@@ -11,7 +11,7 @@ from uuid import uuid4
 from datetime import datetime, timezone
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import update
 
 from apps.api.main import app
 from tests.conftest import member_token, ASYNC_TEST_DB_URL

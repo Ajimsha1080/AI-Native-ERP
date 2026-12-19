@@ -5,12 +5,11 @@ Handles data access for Departments, Employees, AttendanceRecords, LeaveRequests
 """
 
 from decimal import Decimal
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
 from uuid import UUID
 from datetime import date, datetime, timezone
 
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.database.models.erp.hr import (

@@ -3,13 +3,13 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select
-from typing import List, Optional
+from typing import List
 from uuid import UUID
 
 from packages.database.models import AuditEvent, AuditEventType, Organization, Workspace, BusinessUnit, Team, User
 from packages.database.tenant_context import TenantDB, get_tenant_db
 from packages.auth.dependencies import CurrentUser, UserTokenPayload, get_current_user, require_min_role
-from ..schemas.user import UserResponse, UserRoleResponse
+from ..schemas.user import UserResponse
 from ..schemas.base import PaginatedResponse
 from ..schemas.organization import OrganizationResponse, OrganizationUpdate, WorkspaceResponse, BusinessUnitResponse, TeamResponse
 

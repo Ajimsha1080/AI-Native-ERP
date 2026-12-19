@@ -4,10 +4,8 @@ No raw SQL execution from agents.
 All state-changing write operations create an Action in APPROVAL_REQUIRED and never execute directly.
 """
 
-from decimal import Decimal
 from typing import Dict, Any, List, Optional
 from uuid import UUID
-from datetime import date
 
 from sqlalchemy import func, select
 

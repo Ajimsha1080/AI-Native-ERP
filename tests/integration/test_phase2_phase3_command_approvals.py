@@ -7,30 +7,24 @@ Phase 2 & Phase 3 Integration Tests:
 import pytest
 from uuid import uuid4, UUID
 from decimal import Decimal
-from datetime import datetime, timezone, date
+from datetime import date
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy import select
 
 from apps.api.main import app
 from tests.conftest import member_token, ASYNC_TEST_DB_URL
-from packages.auth.tokens import create_access_token
-from packages.database.models import Organization, User, Action, ActionStatus, Approval
-from packages.database.models.erp.inventory import Product, Warehouse, StockLevel
+from packages.database.models import Organization, User, Action, ActionStatus
+from packages.database.models.erp.inventory import Product
 from packages.database.models.erp.sales import Invoice, InvoiceStatus
-from packages.database.models.erp.purchasing import Vendor, PurchaseOrder
+from packages.database.models.erp.purchasing import Vendor
 from packages.database.tenant_context import set_tenant_context
 from packages.agents.approval_service import (
-    propose_state_changing_action,
-    process_approval_decision,
-    extract_tool_amount,
-    APPROVAL_THRESHOLD_USD
+    propose_state_changing_action
 )
 from packages.agents.graph.tools.erp_tools import (
     tool_adjust_stock,
-    tool_create_purchase_order,
-    tool_record_payment,
-    tool_create_journal_entry
+    tool_record_payment
 )
 from packages.config.settings import settings
 

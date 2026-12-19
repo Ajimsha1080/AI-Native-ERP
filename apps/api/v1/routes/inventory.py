@@ -10,7 +10,7 @@ from apps.api.v1.second_person import request_second_person
 from packages.agents.approval_service import evaluate_action_amount, needs_second_person
 from packages.database.models import AuditEvent, AuditEventType
 from packages.database.tenant_context import TenantDB
-from packages.auth.dependencies import CurrentUser, require_role, require_min_role
+from packages.auth.dependencies import CurrentUser, require_role
 from packages.erp.services.inventory_service import InventoryService
 from packages.erp.repositories.inventory_repo import InsufficientStockError
 from packages.schemas.erp import (

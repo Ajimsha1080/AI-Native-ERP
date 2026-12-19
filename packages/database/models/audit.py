@@ -1,9 +1,6 @@
-from typing import List, Optional
-from datetime import datetime
 from sqlalchemy import (
-    Float,
-    Column, String, Text, Integer, Boolean, DateTime, JSON,
-    ForeignKey, Index, Enum as SQLEnum, UniqueConstraint, CheckConstraint
+    Column, String, Text, DateTime, JSON,
+    ForeignKey, Index, CheckConstraint
 )
 from sqlalchemy.orm import relationship
 from enum import Enum
@@ -11,7 +8,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from uuid import uuid4
 
 
-from .base import TenantIDMixin, Base, EnumCol, utc_now
+from .base import Base, EnumCol, utc_now
 
 
 # Names of the events the login route records and the security page counts

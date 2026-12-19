@@ -1,9 +1,8 @@
 """Action and Approval State Machine Routes with TenantDB & CurrentUser."""
 
-from fastapi import APIRouter, Depends, HTTPException, status, Body
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy import select, update, desc
-from typing import List, Optional, Dict, Any, Annotated
+from typing import Optional, Dict, Any, Annotated
 from uuid import UUID
 from datetime import datetime, timezone
 
@@ -11,7 +10,7 @@ from packages.database.tenant_context import TenantDB
 from packages.agents.approval_service import evaluate_action_amount
 from packages.auth.dependencies import CurrentUser, UserTokenPayload, require_min_role
 from packages.database.models import (
-    Action, Approval, User, Agent, AuditEvent, AuditEventType, ActionStatus, ActionType
+    Action, Approval, Agent, AuditEvent, AuditEventType, ActionStatus
 )
 
 router = APIRouter(prefix="/actions", tags=["Actions"])

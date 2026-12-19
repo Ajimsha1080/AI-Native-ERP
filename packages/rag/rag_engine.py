@@ -8,13 +8,11 @@ to provide backward-compatible interfaces for agent runtime and chat services.
 from typing import Any, Collection, Dict, List, Optional
 from pydantic import BaseModel, Field
 
-from packages.rag.pipeline import rag_engine, AdvancedRAGEngine, RAGResponse, RetrievedChunk
-from packages.rag.bm25 import BM25Retriever
+from packages.rag.pipeline import rag_engine, AdvancedRAGEngine, RAGResponse
 from packages.rag.embedding_service import embedding_service
 from packages.rag.reranking_service import reranking_service
 from packages.rag.query_rewrite import query_rewriter
 from packages.rag.llm_service import llm_gateway
-from packages.rag.vector_store import vector_store
 
 
 class RAGDocumentChunk(BaseModel):

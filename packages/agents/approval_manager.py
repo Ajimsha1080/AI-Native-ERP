@@ -6,7 +6,6 @@ from typing import Dict, Any, Optional
 from uuid import UUID
 from decimal import Decimal
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.database.models.erp.agent_runs import PendingApproval, ApprovalStatus

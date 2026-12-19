@@ -2,7 +2,6 @@
 
 from datetime import date, timedelta
 from decimal import Decimal
-from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -12,9 +11,7 @@ from sqlalchemy import select
 from apps.api.main import app
 from packages.agents.approval_service import needs_second_person
 from packages.database.core import async_session_scope
-from packages.database.models import AuditEvent, Organization
-from packages.database.models.erp.accounting import Account, JournalEntry, JournalLine
-from packages.database.tenant_context import set_tenant_context
+from packages.database.models import Organization
 from tests.conftest import member_token
 
 

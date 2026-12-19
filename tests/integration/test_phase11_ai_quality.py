@@ -2,7 +2,6 @@
 
 from uuid import uuid4
 
-import pytest
 
 from packages.rag.access import readable_departments
 from packages.rag.pipeline import AdvancedRAGEngine

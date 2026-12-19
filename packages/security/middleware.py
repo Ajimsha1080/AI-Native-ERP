@@ -7,8 +7,7 @@ Provides security-related middleware for the application.
 import hmac
 import uuid
 import logging
-from typing import Optional, Set
-from fastapi import Request, Response, Depends, HTTPException, status
+from fastapi import Request, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.base import BaseHTTPMiddleware

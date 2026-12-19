@@ -2,7 +2,6 @@ from fastapi import HTTPException
 import pytest
 from uuid import uuid4
 from unittest.mock import patch, MagicMock
-from fastapi.testclient import TestClient
 
 from packages.config.settings import Settings, settings
 from packages.billing.stripe_client import StripeBillingClient, validate_stripe_configuration
@@ -46,7 +45,7 @@ async def test_mock_checkout_session_active_in_test_environment_with_alerts():
     with patch.object(settings, "environment", "test"), \
          patch.object(settings, "stripe_secret_key", ""), \
          patch("packages.billing.stripe_client.struct_logger", mock_logger), \
-         patch("sentry_sdk.capture_message") as mock_sentry_capture:
+         patch("sentry_sdk.capture_message"):
 
         session_data = await StripeBillingClient.create_checkout_session(
             organization_id=org_id,

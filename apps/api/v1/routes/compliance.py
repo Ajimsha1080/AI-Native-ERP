@@ -3,7 +3,7 @@ Compliance and GDPR API routes.
 Provides GDPR Data Portability (Article 20), Right to Erasure (Article 17), and Enterprise Audit Trail Exports.
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -12,23 +12,20 @@ import hmac
 import json
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Query
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from sqlalchemy import select, delete
+from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy import select
 import io
 import csv
 import logging
 
-import stripe
 
 from packages.billing.stripe_client import StripeBillingClient
 from packages.database.tenant_context import TenantDB
 from packages.database.tenant_data import ERASURE_DELAY_DAYS, export_organization
 from packages.auth.dependencies import CurrentUser, require_role
 from packages.database.models import (
-    Organization, User, UserRole, Agent, Workflow,
-    AuditEvent, AuditEventType
+    Organization, User, AuditEvent, AuditEventType
 )
-from packages.security.middleware import token_blacklist_store
 
 logger = logging.getLogger("api.compliance")
 

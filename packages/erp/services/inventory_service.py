@@ -16,7 +16,7 @@ from packages.database.models.erp.inventory import (
 )
 from packages.erp import ledger
 from packages.erp.repositories.inventory_repo import (
-    InventoryRepository, InsufficientStockError
+    InventoryRepository
 )
 
 

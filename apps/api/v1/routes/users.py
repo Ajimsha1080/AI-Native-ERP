@@ -4,7 +4,7 @@ User and Organization Membership Management with TenantDB and Real RBAC.
 
 import hashlib
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Dict, Any
+from typing import Optional, Dict, Any
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
@@ -338,7 +338,7 @@ async def change_user_role(
     membership.role = body.role
 
     from packages.security.audit import log_audit_event
-    from packages.database.models.audit import AuditEvent, AuditEventType
+    from packages.database.models.audit import AuditEventType
     await log_audit_event(
         db=db,
         organization_id=current_user.org_id,

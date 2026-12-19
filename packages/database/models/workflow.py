@@ -1,8 +1,6 @@
-from typing import List, Optional
-from datetime import datetime
 from sqlalchemy import (
     Column, String, Text, Integer, Boolean, DateTime, JSON, Float,
-    ForeignKey, Index, Enum as SQLEnum, UniqueConstraint, CheckConstraint
+    ForeignKey, Index, UniqueConstraint, CheckConstraint
 )
 from sqlalchemy.orm import relationship
 from enum import Enum
@@ -10,7 +8,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from uuid import uuid4
 
 
-from .base import TenantIDMixin, Base, EnumCol, utc_now
+from .base import Base, EnumCol, utc_now
 
 
 class WorkflowType(str, Enum):

@@ -11,7 +11,6 @@ Business rules:
 """
 
 from enum import Enum as PyEnum
-from datetime import date
 from sqlalchemy import (
     Column, String, Text, Numeric, Date, DateTime, ForeignKey,
     CheckConstraint, Index, Enum as SAEnum,
@@ -19,7 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import relationship
 
-from packages.database.models.base import Base, UUIDMixin, TimestampMixin, SoftDeleteMixin
+from packages.database.models.base import Base, SoftDeleteMixin
 
 
 class LeaveType(str, PyEnum):

@@ -10,7 +10,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import relationship
 
-from packages.database.models.base import Base, UUIDMixin, TimestampMixin
+from packages.database.models.base import Base
 
 
 class ApprovalStatus(str, PyEnum):

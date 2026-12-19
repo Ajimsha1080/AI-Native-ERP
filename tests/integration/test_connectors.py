@@ -14,12 +14,8 @@ import httpx
 
 from packages.connectors import (
     QuickBooksConnector,
-    QuickBooksAPIError,
-    QuickBooksAuthError,
     GenericRestConnector,
-    GenericRestAPIError,
     ShopifyConnector,
-    ShopifyAPIError,
 )
 
 

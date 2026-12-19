@@ -10,7 +10,6 @@ from sqlalchemy import select
 from tests.conftest import member_token
 from apps.api.main import app
 from packages.database.tenant_context import set_tenant_context
-from packages.auth.tokens import create_access_token
 from packages.database.core import async_session_scope
 from packages.database.models.user import User, OrganizationMember, UserStatus
 from packages.database.models.organization import Organization

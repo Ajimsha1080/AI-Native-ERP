@@ -11,16 +11,13 @@ Verifies:
 """
 
 import io
-import pytest
 from PIL import Image, ImageDraw
 import fitz  # PyMuPDF
 
 from packages.rag.document_parser import (
     document_parser,
-    EnterpriseDocumentParser,
     ExtractedDocument,
     OCRResult,
-    DocumentChunk,
 )
 
 

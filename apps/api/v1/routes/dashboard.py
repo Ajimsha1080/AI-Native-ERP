@@ -1,26 +1,21 @@
 """Dashboard and Command Center Routes with Real Multi-Tenant Database & RLS Integration."""
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, desc, and_, or_
-from typing import List, Dict, Any, Optional
-import asyncio
+from typing import Dict, Any, Optional
 import json
-import uuid
 import logging
-from datetime import datetime, timezone, timedelta, date
-from decimal import Decimal
+from datetime import datetime, timezone, timedelta
 
 logger = logging.getLogger(__name__)
 
 from packages.database.tenant_context import TenantDB
 from packages.auth.dependencies import CurrentUser
 from packages.database.models import (
-    Organization, Workspace, User, UserRole, Agent,
-    Action, ActionType, ActionStatus, Approval,
-    AuditEvent, AuditEventType, Document, KnowledgeDocument, Workflow
+    User, Agent,
+    Action, ActionStatus, AuditEvent, Document, Workflow
 )
 from packages.database.models.erp.inventory import Product, Warehouse, StockLevel, StockMovement
 from packages.database.models.erp.sales import Customer, SalesOrder, Invoice, InvoiceStatus, OrderStatus

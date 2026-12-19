@@ -1,11 +1,11 @@
 """User-related schemas."""
 
-from typing import Optional, List
+from typing import Optional
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 from datetime import datetime
 from uuid import UUID
 
-from .base import UUIDResponse, PaginationParams, PaginatedResponse
+from .base import UUIDResponse
 
 
 class UserCreate(BaseModel):

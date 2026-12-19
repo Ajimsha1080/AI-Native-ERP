@@ -70,7 +70,6 @@ def needs_rehash(hashed: str) -> bool:
 
 
 import re
-from fastapi import HTTPException, status
 
 COMMON_PASSWORDS = {
     "password", "123456", "12345678", "123456789", "qwerty", "abc123",

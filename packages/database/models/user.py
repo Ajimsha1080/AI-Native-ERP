@@ -1,9 +1,7 @@
-from typing import List, Optional
-from datetime import datetime, timedelta
+from typing import List
 from sqlalchemy import (
-    Float,
     BigInteger, Column, String, Text, Integer, Boolean, DateTime, ForeignKey,
-    Index, UniqueConstraint, CheckConstraint, text, Enum as SQLEnum, JSON
+    Index, UniqueConstraint, CheckConstraint, text, JSON
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -16,7 +14,7 @@ from .base import TenantIDMixin, Base, EnumCol, utc_now
 try:
     from enum import Enum
 except ImportError:
-    from enum import IntEnum
+    pass
 
 
 class UserRoleType(str, Enum):

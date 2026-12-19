@@ -257,18 +257,21 @@ class QuickBooksConnector(BaseConnector):
             "payments": "Payment"
         }
         table_name = table_map.get(entity, entity.capitalize())
-        
-        limit = query.get("limit", 20) if query else 20
+        if not table_name.isidentifier():
+            raise ValueError(f"Unsupported QuickBooks entity type: {entity_type}")
+
+        limit = max(1, min(int(query.get("limit", 20)), 1000)) if query else 20
         where_clause = ""
         if query and "since" in query:
             since_val = query["since"]
             if isinstance(since_val, datetime):
-                since_str = since_val.strftime("%Y-%m-%dT%H:%M:%S%z")
+                since_dt = since_val
             else:
-                since_str = str(since_val)
+                since_dt = datetime.fromisoformat(str(since_val).replace("Z", "+00:00"))
+            since_str = since_dt.strftime("%Y-%m-%dT%H:%M:%S%z")
             where_clause = f" WHERE MetaData.LastUpdatedTime > '{since_str}'"
 
-        sql = f"select * from {table_name}{where_clause} maxresults {limit}"
+        sql = f"select * from {table_name}{where_clause} maxresults {limit}"  # nosec B608
         url = f"{self.base_url}/v3/company/{self.realm_id}/query"
         
         response = await self._request_with_retry("GET", url, params={"query": sql})

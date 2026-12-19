@@ -255,7 +255,7 @@ class EnterpriseDocumentParser:
                 method="opencv_contour_analyzer",
                 metadata={"width": width, "height": height, "text_regions": text_regions}
             )
-        except Exception as cv_err:
+        except Exception:
             return OCRResult(
                 text=f"[Scanned Image Document: {filename}]",
                 confidence=0.50,

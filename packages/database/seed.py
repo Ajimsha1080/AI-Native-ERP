@@ -4,7 +4,6 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
 import uuid
-from datetime import datetime
 from packages.database.core import session_scope, init_database
 from packages.database.models import (
     Organization, Workspace, BusinessUnit, Team,
@@ -12,7 +11,6 @@ from packages.database.models import (
     Agent, AgentType, AgentStatus,
     Action, ActionType, ActionStatus, Approval,
     AuditEvent, AuditEventType,
-    Connector, ConnectorConfig, ConnectorType, ConnectorStatus, SyncStatus,
     Workflow, WorkflowType, WorkflowStatus
 )
 

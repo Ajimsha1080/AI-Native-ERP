@@ -12,12 +12,11 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from packages.database.models import Organization
-from packages.database.models.erp.accounting import Account, AccountType, EntryStatus, JournalEntry, JournalLine
-from packages.database.models.erp.inventory import MovementType, Product, StockLevel, Warehouse
+from packages.database.models.erp.accounting import AccountType, EntryStatus
+from packages.database.models.erp.inventory import MovementType
 from packages.database.tenant_context import set_tenant_context
 from packages.erp.repositories.accounting_repo import AccountingRepository, JournalImbalanceError
 from packages.erp.repositories.inventory_repo import InsufficientStockError, InventoryRepository

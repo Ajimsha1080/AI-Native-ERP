@@ -1,17 +1,11 @@
-from typing import List, Optional
 from sqlalchemy import (
-    Float,
     Column, String, Text, Integer, Boolean, JSON, Date, DateTime, Numeric,
     ForeignKey, Index, UniqueConstraint, CheckConstraint
 )
-from datetime import datetime
 from sqlalchemy.orm import relationship
-from enum import Enum
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from uuid import uuid4
 
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from uuid import uuid4
 
 from .base import TenantIDMixin, Base, utc_now
 

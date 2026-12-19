@@ -12,13 +12,13 @@ Business rules:
 
 from enum import Enum as PyEnum
 from sqlalchemy import (
-    Column, String, Text, Numeric, Date, DateTime, Integer,
+    Column, String, Text, Numeric, Date, Integer,
     ForeignKey, CheckConstraint, Index, Enum as SAEnum,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import relationship
 
-from packages.database.models.base import Base, UUIDMixin, TimestampMixin, SoftDeleteMixin
+from packages.database.models.base import Base, SoftDeleteMixin
 
 
 class OrderStatus(str, PyEnum):

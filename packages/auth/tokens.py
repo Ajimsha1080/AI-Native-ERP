@@ -14,8 +14,7 @@ from typing import Optional, Set
 from uuid import UUID
 
 import jwt
-from jwt import PyJWTError as JWTError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from packages.config.settings import settings
 

@@ -1,11 +1,11 @@
 """Action-related schemas."""
 
-from typing import Optional, List
-from pydantic import BaseModel, Field, ConfigDict, HttpUrl
+from typing import Optional
+from pydantic import BaseModel, Field, ConfigDict
 from datetime import datetime
 from uuid import UUID
 
-from .base import UUIDResponse, PaginationParams, PaginatedResponse
+from .base import UUIDResponse
 
 
 class ActionCreate(BaseModel):

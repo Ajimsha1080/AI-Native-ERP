@@ -15,7 +15,7 @@ from tests.conftest import member_token
 from httpx import AsyncClient, ASGITransport
 
 from apps.api.main import app
-from packages.ai.tts_service import tts_service, TTSService, VOICE_CATALOG
+from packages.ai.tts_service import TTSService
 
 
 def test_tts_voice_catalog():

@@ -19,7 +19,7 @@ from packages.database.models.erp.inventory import MovementType, Product
 from packages.erp import ledger
 from packages.erp.repositories.inventory_repo import InventoryRepository
 from packages.erp.repositories.sales_repo import (
-    SalesRepository, InvoiceMismatchError
+    SalesRepository
 )
 from packages.erp.validation import ErpValidationError, to_amount
 

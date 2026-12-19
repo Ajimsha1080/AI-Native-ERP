@@ -10,10 +10,10 @@ from uuid import UUID
 from datetime import datetime, timezone
 from fastapi import APIRouter, Body, Depends, HTTPException, status, Query, Path
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, and_, or_, func
+from sqlalchemy import select, or_, func
 
 from packages.database.models import Agent, AgentTool, Tool
-from packages.database.tenant_context import TenantDB, get_tenant_db
+from packages.database.tenant_context import get_tenant_db
 from packages.auth.dependencies import CurrentUser, UserTokenPayload, get_current_user, require_min_role
 from packages.database.models.tool import ToolCategory, ToolStatus
 from packages.erp.validation import ErpValidationError

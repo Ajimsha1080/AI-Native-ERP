@@ -12,8 +12,6 @@ Verifies:
 import pytest
 import uuid
 from unittest.mock import patch, MagicMock
-from fastapi import HTTPException
-from httpx import AsyncClient, ASGITransport
 
 from packages.database.tenant_context import set_tenant_context
 from packages.config.settings import settings
@@ -21,10 +19,9 @@ from packages.rag.embedding_service import EmbeddingService, EmbeddingServiceErr
 from packages.rag.vector_store import PGVectorStore
 from packages.database.models import (
     KnowledgeDocument, KnowledgeChunk, KnowledgeBase, Document,
-    DocumentCategory, DocumentStatus, Organization, User
+    DocumentCategory, DocumentStatus, Organization
 )
 from packages.database.core import AsyncSessionLocal
-from apps.api.main import app
 
 
 @pytest.mark.asyncio
@@ -94,7 +91,6 @@ async def test_startup_dimension_validation():
 async def test_document_indexing_failure_marks_document_failed():
     """Verifies that when embedding fails, KnowledgeDocument is marked 'failed' with error telemetry."""
     org_id = uuid.uuid4()
-    user_id = uuid.uuid4()
     doc_id = uuid.uuid4()
     kb_id = uuid.uuid4()
 

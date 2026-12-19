@@ -15,7 +15,6 @@ Implements a 3-tier memory engine:
 """
 
 import math
-import hashlib
 import json
 from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime, timezone

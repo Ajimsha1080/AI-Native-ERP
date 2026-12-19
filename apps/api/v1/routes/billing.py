@@ -2,7 +2,7 @@
 Billing REST API routes for Stripe Checkout, Customer Portal, idempotent webhooks, and subscription status.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy import func, select

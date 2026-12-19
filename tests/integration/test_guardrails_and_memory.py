@@ -15,8 +15,8 @@ Covers:
 import pytest
 import uuid
 from tests.conftest import member_token
-from packages.security.guardrails import guardrails, AIGuardrailEngine
-from packages.agents.memory import memory_manager, AgentMemoryEngine, MemoryManager
+from packages.security.guardrails import guardrails
+from packages.agents.memory import memory_manager
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -245,7 +245,6 @@ def test_entity_and_semantic_preference_memory():
 async def test_dashboard_command_and_home_optional_auth():
     from httpx import AsyncClient, ASGITransport
     from apps.api.main import app
-    from packages.auth.tokens import create_access_token
     from uuid import uuid4
 
     transport = ASGITransport(app=app)
@@ -310,7 +309,6 @@ async def test_credit_card_and_sensitive_data_exfiltration_blocked_and_masked():
     # 3. End-to-end command endpoint block on card exfiltration
     from httpx import AsyncClient, ASGITransport
     from apps.api.main import app
-    from packages.auth.tokens import create_access_token
     from uuid import uuid4
 
     token = await member_token(user_id=uuid4(), org_id=uuid4(), role="admin")

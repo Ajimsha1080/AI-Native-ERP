@@ -14,7 +14,6 @@ from alembic.config import Config
 from alembic import command
 
 from packages.database.models.base import Base
-import packages.database.models  # load all models
 from packages.database.core import get_rls_tables
 from tests.conftest import ASYNC_TEST_DB_URL
 
