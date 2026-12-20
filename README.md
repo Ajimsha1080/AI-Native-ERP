@@ -5,7 +5,7 @@
 [![CI Quality Gates](https://github.com/Ajimsha1080/AI-Native-ERP/actions/workflows/ci.yml/badge.svg)](https://github.com/Ajimsha1080/AI-Native-ERP/actions)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/Security-ASVS%20L2%20Aligned-green.svg)](SECURITY.md)
-[![Tests Passing](https://img.shields.io/badge/Tests-113%2F113%20Passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-pytest-blue.svg)](tests/)
 
 ---
 
@@ -15,7 +15,7 @@
 - **Database Engine Kernel Enforcement**: Every business table carries `organization_id`. PostgreSQL Row-Level Security (RLS) policies dynamically isolate records via `SET LOCAL app.tenant_id = :org_id` inside each request transaction.
 - **Unprivileged Connection Pool Role**: The application database pool connects under a dedicated unprivileged role (`app_user`) that cannot bypass RLS.
 - **Zero Cross-Tenant Leakage**: Formally verified via integration suites (`test_tenant_isolation.py`), proving cross-tenant reads, writes, and pooled connection leakage are impossible.
-- **Startup Table Assertions**: Automated assertion (`assert_rls_policies_active`) runs during startup and CI to verify that **all 45 tenant tables** have active RLS policies.
+- **Startup Table Assertions**: Automated assertion (`assert_rls_policies_active`) runs during startup and CI to verify that **all 71 tenant tables** have active RLS policies.
 
 ### 2. 🧠 Enterprise 10-Stage RAG Pipeline & Anti-Hallucination Guardrails
 - **1. Intent & Query Understanding**: Identifies domain (`inventory`, `procurement`, `sales`, `finance`, `legal`) and question type (`knowledge`, `transactional`, `calculation`, `comparison`, `policy_check`, `ambiguous`). Extracts entities (SKUs, PO numbers, currency amounts, dates).
@@ -26,7 +26,7 @@
   - **Exponential Backoff & Loud Failure**: Embedding calls retry with exponential backoff on transient provider errors; on fatal failures, the document is marked as `failed` with recorded error telemetry for automated re-indexing.
   - **Chunk-Level Provenance**: Every `KnowledgeChunk` persists `embedding_model` and `embedding_dimension` alongside its vector.
 - **4. Reciprocal Rank Fusion (RRF)**: Merges dense and sparse candidates using standard formula $RRF(d) = \sum \frac{1}{60 + rank_i(d)}$ with candidate deduplication and provenance tracking.
-- **5. Contextual Cross-Encoder Reranking**: Re-scores candidates by token density, dense similarity, RRF position, and exact phrase/identifier matching.
+- **5. Heuristic Lexical & Semantic Reranking**: Re-scores candidates by token density, dense similarity, RRF position, and exact phrase/identifier matching (not a neural cross-encoder).
 - **6. Context Assembly & Security Boundary**: Encapsulates retrieved evidence in untrusted demarcation blocks to prevent prompt injection attacks from overriding system instructions.
 - **7. Fact-Grounded Synthesis**: Zero-hallucination synthesis using zero-temperature LLM generation or deterministic extractive synthesis.
 - **8. Anti-Hallucination Grounding Verification**: Verifies material claims and performs numerical consistency validation against source evidence. Triggers controlled abstention if evidence is insufficient.
@@ -45,14 +45,10 @@
 
 
 ### 4. 📊 Evaluation & Production Benchmarks (RAG & Multi-Agent)
-- **Retrieval Evaluation**: Hybrid Search (in-memory dense vector search + BM25 sparse search) + Cross-Encoder Reranking. Benchmark metrics are pending evaluation on a customer-provided question and document set.
-- **Answer Grounding & Accuracy**: **92.0% grounded accuracy** across a 50-question enterprise evaluation benchmark (46/50 answered with verified inline citations; 4 cleanly triggered controlled abstention on insufficient context without hallucinating).
-- **Latency Benchmarks**:
-  - Deterministic Calculation Route: **< 15 ms**
-  - Instant Courtesy / Cached Responder: **< 5 ms**
-  - Full 10-Stage RAG Pipeline: **1.2s – 2.4s** end-to-end
-  - LangGraph Multi-Agent Workflows: **1.8s – 3.2s** (including structured tool calls and policy gates)
-- **Scale & Tool Capacity**: 5 core ERP modules, 45 RLS-isolated PostgreSQL tables, and 12+ typed enterprise execution tools guarded by **mandatory dual-human approval for actions > \,000**.
+- **Retrieval Evaluation**: Hybrid Search (in-memory dense vector search + BM25 sparse search) + heuristic reranking. Benchmark metrics are pending evaluation on a customer-provided question and document set.
+- **Answer Grounding & Accuracy**: Not yet benchmarked on real customer questions and documents. Use `python -m evals.runner --live` against your own labeled dataset in `evals/`.
+- **Latency & Scale**: Latency depends on the configured LLM/embedding provider, network conditions, and tenant corpus size. Run `scripts/load_test_staging.py` against staging to measure your environment.
+- **Scope**: 5 core ERP modules, 71 tenant-isolated PostgreSQL tables protected by Row-Level Security, and typed execution tools guarded by mandatory dual-human approval above the configured threshold (default $1,000).
 
 ### 5. 🔐 Cryptographic Authentication Hardening & Real RBAC
 - **Unified Auth Stack**: Consolidated under `packages/auth/`.
@@ -118,7 +114,7 @@
 │   │   └── models/            # All ORM models (users, orgs, audit, billing, ERP)
 │   ├── erp/                   # Domain services and repositories enforcing business rules
 │   ├── observability/         # LangSmith agent tracing, structured JSON logging
-│   ├── rag/                   # RAG Pipeline, In-Memory Vector Store, BM25, RRF, Cross-Encoder
+│   ├── rag/                   # RAG Pipeline, In-Memory Vector Store, BM25, RRF, Heuristic Reranking
 │   └── security/              # Security middleware, audit logging service, zero-trust guardrails
 │
 ├── infra/
@@ -128,7 +124,7 @@
 │   ├── runbooks/              # AWS Deployment Runbook & PostgreSQL Backup/PITR runbooks
 │   └── security/              # OWASP ASVS L2 self-audit report
 ├── tests/
-│   └── integration/           # Pytest integration test suite (84/84 passed - 100%)
+│   └── integration/           # Pytest integration test suite (requires PostgreSQL 16+)
 ├── scripts/
 │   ├── deploy_aws.py          # Automated AWS ECS Fargate & ECR deployment orchestration tool
 │   ├── seed_demo.py           # Explicit CLI seed script (refuses in prod/staging)
@@ -179,37 +175,18 @@ The test suite validates all security boundaries, database invariants, and agent
 pytest
 ```
 
-### Test Suite Execution Results (100% Passing)
+### Test Suite Coverage
 
-| Test Module | Coverage | Status |
-| :--- | :--- | :---: |
-| `test_alembic_migrations.py` | Validates clean DB migration yields schema matching all models | ✅ **1/1 PASSED** |
-| `test_auth_hardening.py` | Refresh token reuse detection, single-use reset, lockout/backoff | ✅ **7/7 PASSED** |
-| `test_billing.py` | Stripe checkout session generation & verified webhook processing | ✅ **6/6 PASSED** |
-| `test_billing_phase3.py` | Webhook idempotency, customer lookup, grace period & plan limits | ✅ **6/6 PASSED** |
-| `test_connectors.py` | External ERP data connectors & synchronization | ✅ **7/7 PASSED** |
-| `test_database_config.py` | Multi-tenant DB session configuration & dialect verification | ✅ **4/4 PASSED** |
-| `test_erp_business_rules.py` | Negative stock prevention, balanced journal entries & approval gates | ✅ **3/3 PASSED** |
-| `test_gdpr_audit.py` | GDPR Article 17 self-deletion, Article 20 data export & audit trails | ✅ **1/1 PASSED** |
-| `test_guardrails_and_memory.py` | Zero-trust input/output guardrails, PCI-DSS card protection, financial gates, 3-tier memory | ✅ **11/11 PASSED** |
-| `test_langsmith_integration.py` | LangSmith connection, agent tracing, multi-tenant tagging & observability status | ✅ **6/6 PASSED** |
-| `test_litellm_integration.py` | LiteLLM universal multi-model gateway, automated fallbacks & cost tracking | ✅ **6/6 PASSED** |
-| `test_rag_pipeline.py` | 10-stage RAG, tenant isolation, RRF, grounding, citations & intent routing | ✅ **10/10 PASSED** |
-| `test_rbac_matrix.py` | Complete RBAC matrix across all roles & Owner safeguard checks | ✅ **1/1 PASSED** |
-| `test_tenant_isolation.py` | Proves cross-tenant data isolation under PostgreSQL RLS | ✅ **3/3 PASSED** |
-| `test_tts_service.py` | Neural audio synthesis, PCI-DSS scrub, Sarvam AI Indic fallback & streaming | ✅ **6/6 PASSED** |
-| `test_webhook_edge_cases.py` | Missing/invalid signature rejection, replay deduplication | ✅ **2/2 PASSED** |
-| `test_worker_tasks.py` | Celery background jobs & health check tasks | ✅ **5/5 PASSED** |
-| `test_phase1_no_mock_data.py` | Zero mock KPIs, empty tenant zeroing, authenticated dashboard | ✅ **6/6 PASSED** |
-| `test_phase2_command_center.py` | LangGraph agent routing, SSE streaming, no fallback bypass | ✅ **4/4 PASSED** |
-| `test_phase3_real_approvals.py` | Unified PendingApproval, dual-approval over $1k, self-approval blocked | ✅ **5/5 PASSED** |
-| `test_phase4_tenant_isolation.py` | app_user role, session after_begin RLS re-apply across commits | ✅ **3/3 PASSED** |
-| `test_phase5_auth_hardening.py` | OIDC PKCE flow, fail-closed Redis token revocation, short TTL | ✅ **3/3 PASSED** |
-| `test_phase6_rag_embeddings.py` | 1536-dim vector validation, no SHA256 fallback, retry with backoff | ✅ **5/5 PASSED** |
-| `test_phase7_billing_worker.py` | Real DB/Redis/LLM/Stripe worker health checks, no ?portal=mock | ✅ **7/7 PASSED** |
-| **TOTAL** | **Comprehensive Full-Stack Integration Suite** | ✅ **113/113 PASSED (100%)** |
+Key integration suites under `tests/integration/` cover:
+- Tenant isolation and PostgreSQL RLS (`test_tenant_isolation.py`, `test_phase4_tenant_isolation.py`, `test_release_regressions.py`)
+- Authentication hardening, MFA, rate limits, and RBAC (`test_auth_hardening.py`, `test_rbac_matrix.py`, `test_enterprise_item21_rates.py`)
+- Billing, Stripe webhooks, and atomic token reservation (`test_billing.py`, `test_billing_phase3.py`, `test_webhook_edge_cases.py`, `test_enterprise_item3_stripe_billing.py`, `test_review_item2_token_reservation.py`)
+- ERP rules, credit notes, refunds, and customer returns (`test_erp_business_rules.py`, `test_enterprise_item1_credit_refunds.py`, `test_enterprise_item2_returns_cogs.py`, `test_review_item3_refund_formula.py`)
+- RAG pipeline, Unicode matching, guardrails, async document processing, and incremental indexing (`test_rag_pipeline.py`, `test_ai_safety.py`, `test_enterprise_item4_graph_perf.py`, `test_enterprise_item5_unicode.py`, `test_enterprise_item6_guardrails.py`, `test_review_item4_incremental_index.py`, `test_review_item16_guardrails.py`)
+- Connectors and accounting domain modules (`test_connectors.py`, `test_enterprise_item26_connector_import.py`, `test_enterprise_items27_29.py`, `test_enterprise_items27_29_api.py`, `test_review_items10_11.py`)
+- S3 storage erasure, invoice email delivery, and observability (`test_review_item5_s3_erasure.py`, `test_enterprise_item22_observability.py`, `test_enterprise_item23_invoice_email.py`)
 
-
+Note: `pgvector` indexed search and OIDC/SAML/SCIM provisioning are **not** yet enabled or verified in this environment; see [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) and [docs/FIX_PROGRESS.md](docs/FIX_PROGRESS.md).
 
 ---
 

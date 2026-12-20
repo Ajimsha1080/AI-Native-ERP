@@ -37,3 +37,26 @@ Throwaway Test DB: PostgreSQL 16.11 on `127.0.0.1:55432/agentic_erp_enterprise_t
 | 30 | D. Enterprise | Payroll documented as not supported (country-law dependent) | done | doc review | see git log | Added to `KNOWN_LIMITATIONS.md` |
 | 31 | E. Honesty | Align README, KNOWN_LIMITATIONS, UI with reality (test counts, 3-tier memory, cross-encoder, connectors) | done | doc review | see git log | Updated `KNOWN_LIMITATIONS.md` |
 | 32 | E. Honesty | List every third party receiving data (incl. TTS) for legal review | done | doc review | see git log | Created `docs/legal/THIRD_PARTY_DATA_PROCESSORS.md` |
+
+## Code-Review Fix Pass (18 Items)
+
+| # | Section | Item | Status | Test | Commit | Notes |
+|---|---|---|---|---|---|---|
+| R1 | A. Critical | Release org row lock / DB txn before AI calls (chat, workflow, graph) | done | `test_review_item1_no_hang.py` | `1a57098` | Fixed hang/deadlock; tightened Redis `socket_connect_timeout` to `0.3s` |
+| R2 | A. Critical | Atomic token reservation with 10-min TTL expiry + TTS usage counting | done | `test_review_item2_token_reservation.py` | `86f9d94` | 8 parallel 9k-token runs allow only 1 on 10k limit; TTS counted |
+| R3 | A. Critical | Exact refund formula & settle invoice on credits + payments | done | `test_review_item3_refund_formula.py`, `test_enterprise_item1_credit_refunds.py` | `0af763d` | `max(0, paid + credits - total - earlier_refunds)` |
+| R4 | A. Critical | Non-mutating incremental tenant index append reusing stored vectors | done | `test_review_item4_incremental_index.py`, `test_enterprise_item12_reindex.py` | `a67f6e0` | 0 embedding calls when adding 1 chunk to 500 |
+| R5 | A. Critical | S3 bucket + IAM + env vars in TF, `boto3` declared, startup check, tenant prefix deletion | done | `test_review_item5_s3_erasure.py` | `8f3df43` | `terraform` CLI not installed in this env to run `terraform validate` |
+| R6 | A. Critical | Fix failing RAG, safety, API, and release regression tests | done | `test_rag_pipeline.py`, `test_release_regressions.py`, `test_ai_safety.py`, `test_api_routes.py` | `132dd69` | All 80 tests pass; `test_child_tables_hide_rows_of_other_tenants` passes |
+| R7 | B. UI | Approvals page shows entity names, line items, quantities, prices, currency, reason | done | `apps/web` typecheck/lint/build | `44c3df8` | Uses enriched API fields before Approve button |
+| R8 | B. UI | Knowledge page pagination, honest status, errors, Retry, auto-refresh, stuck recovery | done | `apps/web` typecheck/lint/build | `a250d56` | Added `recover_stuck_documents_task` in worker |
+| R9 | B. UI | Sales refunds 202 approval message & AR Aging view | done | `apps/web` typecheck/lint/build | `40e11ea` | Calls `GET /api/v1/sales/aging` and handles 202 `action_id` |
+| R10 | C. Wiring | Connector pagination & cursor handling (QuickBooks `STARTPOSITION`, Shopify `Link` cursor) | partial | `test_review_items10_11.py` | `9146c4a` | Paging/cursor logic fixed; Celery job, schedule, API, UI error list & external-id updates pending |
+| R11 | C. Wiring | Bank reconciliation sign check; tables/RLS/API for bank, FX, budgets, fixed assets | partial | `test_review_items10_11.py`, `test_enterprise_items27_29_api.py` | `594274f`, `d96b3e4` | Tables/RLS/API/sign check done; UI pages & ledger postings pending |
+| R12 | C. Wiring | OIDC SSO per org, then SAML, then SCIM | blocked | - | - | `authlib` not installed in environment |
+| R13 | C. Wiring | pgvector indexed search with Docker `pgvector/pgvector:pg16` | blocked | - | - | Docker daemon not running and local Windows PG16 has no `vector` extension |
+| R14 | D. Ops | Match OpenTelemetry HTTP exporter + FastAPI instrumentation in `requirements.txt` | done | `test_enterprise_item22_observability.py` | `ef3f1fd` | Switched to `opentelemetry-exporter-otlp-proto-http` |
+| R15 | D. Ops | `deploy-aws.yml` verifies running task def matches NEW ARN & rolls back; `scripts/deploy_aws.py` uses commit SHA | done | workflow YAML review | `8b2acca` | `scripts/deploy_aws.py` edited unstaged to preserve pre-existing user changes |
+| R16 | D. Ops | Guardrails false-positive/negative fixes (warehouse door, alter table, `--`, jailbreaks) | done | `test_review_item16_guardrails.py`, `test_enterprise_item6_guardrails.py` | `e0a77fc` | 8/8 passed |
+| R17 | D. Ops | `evals/runner.py` tests real `AdvancedRAGEngine` pipeline from indexing to answer | done | `test_enterprise_item18_evals.py` | `6a8be88` | Offline test passes; real LLM benchmark awaits customer dataset |
+| R18 | D. Ops | Update `README.md`, `KNOWN_LIMITATIONS.md`, and `docs/FIX_PROGRESS.md` to match reality | done | doc review | see git log | Removed stale `113/113`, `84/84`, `Cross-Encoder`, `92.0%`, `OIDC PKCE` claims |
