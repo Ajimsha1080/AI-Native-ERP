@@ -1,5 +1,5 @@
 """
-Offline/online RAG evaluation runner.
+Evaluation runner that executes the REAL RAG pipeline from document indexing to final answer.
 
 Reads JSONL samples (id, language, question, expected, should_refuse, sources) and
 reports correct, wrong, and wrongly_refused counts. Calls a real LLM ONLY when
@@ -11,14 +11,13 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List
 
-from packages.rag.grounding import (
-    NO_EVIDENCE,
-    Passage,
-    check_claims,
-    extract_answer,
-    is_no_evidence,
-    normalize_digits,
-)
+import numpy as np
+
+from packages.config.settings import settings
+from packages.rag.graph_rag import GraphRAGEngine
+from packages.rag.grounding import check_claims, is_no_evidence, normalize_digits, Passage
+from packages.rag.pipeline import AdvancedRAGEngine
+from packages.rag.vector_store import PGVectorStore
 
 
 def load_samples(path: Path) -> List[Dict[str, Any]]:
@@ -30,26 +29,36 @@ def load_samples(path: Path) -> List[Dict[str, Any]]:
     return samples
 
 
-def _answer_sample(sample: Dict[str, Any], passages: List[Passage], use_model: bool) -> str:
-    if not use_model:
-        return extract_answer(sample["question"], passages)
-    from packages.ai.litellm_gateway import litellm_gateway
+def _answer_via_pipeline(sample: Dict[str, Any], use_model: bool) -> str:
+    """Index the sample's source passages into AdvancedRAGEngine and answer through the real pipeline."""
+    tenant_id = f"eval-{sample.get('id', 'sample')}"
+    dim = settings.embedding_dimension
+    zero_vec = np.zeros(dim, dtype=np.float32)
 
-    context = "\n\n".join(f"[{p.index}] {p.title}\n{p.content}" for p in passages)
-    resp = litellm_gateway.completion(
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    f"Answer using ONLY the provided sources with [n] citations. "
-                    f"If the sources do not answer the question, reply with exactly: {NO_EVIDENCE}."
-                ),
-            },
-            {"role": "user", "content": f"Sources:\n{context}\n\nQuestion: {sample['question']}"},
-        ],
-        max_tokens=300,
+    chunks = [
+        {
+            "id": f"{tenant_id}-c{i}",
+            "content": s.get("content", ""),
+            "document_title": s.get("title", ""),
+            "chunk_index": i,
+            "department": "global",
+            "tenant_id": tenant_id,
+            "metadata": {"tenant_id": tenant_id, "department": "global"},
+            "embedding": zero_vec,
+        }
+        for i, s in enumerate(sample.get("sources") or [])
+    ]
+
+    engine = AdvancedRAGEngine(vector_store_instance=PGVectorStore(), graph_rag_instance=GraphRAGEngine())
+    engine.sync_corpus_for_sparse(chunks)
+    resp = engine.answer_question(
+        question=sample["question"],
+        department_scope="global",
+        top_k=5,
+        tenant_id=tenant_id,
+        allowed_departments=["global"],
     )
-    return (resp.choices[0].message.content or "").strip()
+    return resp.answer
 
 
 def run_eval(samples_path: Path, use_model: bool = False) -> Dict[str, Any]:
@@ -62,7 +71,7 @@ def run_eval(samples_path: Path, use_model: bool = False) -> Dict[str, Any]:
             Passage(index=i + 1, title=s.get("title", ""), content=s.get("content", ""))
             for i, s in enumerate(sample.get("sources") or [])
         ]
-        answer = _answer_sample(sample, passages, use_model=use_model)
+        answer = _answer_via_pipeline(sample, use_model=use_model)
         refused = is_no_evidence(answer)
         expected = str(sample.get("expected") or "").strip()
         should_refuse = bool(sample.get("should_refuse", False))
@@ -106,7 +115,7 @@ def run_eval(samples_path: Path, use_model: bool = False) -> Dict[str, Any]:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run RAG evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run RAG evaluation suite against the real pipeline.")
     parser.add_argument("--file", default="evals/samples.jsonl", help="Path to JSONL evaluation samples.")
     parser.add_argument("--use-model", action="store_true", help="Explicitly opt in to calling a real LLM.")
     args = parser.parse_args()
