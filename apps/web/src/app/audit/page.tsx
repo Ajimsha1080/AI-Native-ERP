@@ -35,29 +35,39 @@ export default function AuditPage() {
 
   const canExportLogs = canPerform(["owner", "admin", "manager"]);
 
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+
   const handleExportCSV = () => {
     const logs = data?.logs || [];
     if (logs.length === 0) {
-      alert("No audit logs to export.");
+      setExportNotice("No audit logs to export.");
       return;
     }
-    const headers = ["Timestamp", "Actor", "Action", "Resource", "IP Address", "Status", "Risk"];
-    const rows = logs.map((l: any) => [
-      `"${l.timestamp || ''}"`,
-      `"${l.actor || ''}"`,
-      `"${l.action || ''}"`,
-      `"${l.resource || ''}"`,
-      `"${l.ip || ''}"`,
-      `"${l.status || ''}"`,
-      `"${l.risk || ''}"`
+    setExportNotice(null);
+    const csvCell = (val: unknown) => {
+      const raw = val == null ? "" : String(val);
+      const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const headers = ["Time", "Actor", "Action", "System", "Status", "Risk"];
+    const rows = logs.map((l) => [
+      csvCell(l.time),
+      csvCell(l.actor),
+      csvCell(l.action),
+      csvCell(l.system),
+      csvCell(l.status),
+      csvCell(l.risk),
     ]);
-    const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map(r => r.join(","))].join("\n");
+    const csvContent = [headers.map(csvCell).join(","), ...rows.map((r) => r.join(","))].join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.setAttribute("href", encodeURI(csvContent));
+    link.setAttribute("href", url);
     link.setAttribute("download", `audit_logs_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const fetchLogs = useCallback(async () => {
@@ -121,6 +131,11 @@ export default function AuditPage() {
       </div>
 
       <div className="content">
+        {exportNotice && (
+          <div role="status" className="ds-toast ds-toast-warning" style={{ marginBottom: "16px" }}>
+            <span>{exportNotice}</span>
+          </div>
+        )}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
           <div>
             <h1 className="display" style={{ fontSize: "24px" }}>System Audit Trail</h1>

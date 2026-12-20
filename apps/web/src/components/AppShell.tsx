@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { AuthProvider, useAuth } from "../lib/auth-context";
+import { ConfirmProvider } from "./ds/ConfirmDialog";
 import Sidebar from "./Sidebar";
 import CommandPalette from "./CommandPalette";
 import ChatWidget from "./ChatWidget";
@@ -102,24 +103,26 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthProvider>
-      {isStandalonePage ? (
-        <main>{children}</main>
-      ) : (
-        <div className={`shell ${collapsed ? "shell-collapsed" : ""}`}>
-          <Sidebar
-            collapsed={collapsed}
-            mobileOpen={mobileOpen}
-            onCloseMobile={() => setMobileOpen(false)}
-            onToggleCollapse={() => setCollapsed((c) => !c)}
-          />
-          <div className="shell-body">
-            <TopBar onOpenMobile={() => setMobileOpen(true)} />
-            {children}
+      <ConfirmProvider>
+        {isStandalonePage ? (
+          <main>{children}</main>
+        ) : (
+          <div className={`shell ${collapsed ? "shell-collapsed" : ""}`}>
+            <Sidebar
+              collapsed={collapsed}
+              mobileOpen={mobileOpen}
+              onCloseMobile={() => setMobileOpen(false)}
+              onToggleCollapse={() => setCollapsed((c) => !c)}
+            />
+            <div className="shell-body">
+              <TopBar onOpenMobile={() => setMobileOpen(true)} />
+              {children}
+            </div>
+            <CommandPalette />
+            <ChatWidget />
           </div>
-          <CommandPalette />
-          <ChatWidget />
-        </div>
-      )}
+        )}
+      </ConfirmProvider>
     </AuthProvider>
   );
 }

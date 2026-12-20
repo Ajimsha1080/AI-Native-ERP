@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, formStyle, formatDate, inputStyle, useAction, useLoad } from "@/components/ui";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Doc {
   id: string;
@@ -27,6 +28,7 @@ export default function KnowledgePage() {
   const [page, setPage] = useState(1);
   const state = useLoad<Doc[]>(`/api/v1/knowledge/documents?page=${page}&page_size=${PAGE_SIZE}`);
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [search, setSearch] = useState("");
   const [uploading, setUploading] = useState(false);
 
@@ -54,7 +56,8 @@ export default function KnowledgePage() {
     }
   };
   const remove = async (doc: Doc) => {
-    if (!window.confirm(`Delete "${doc.name}"?`)) return;
+    const ok = await confirm({ title: `Delete "${doc.name}"?`, description: "This document and its indexed chunks will be permanently removed.", confirmLabel: "Delete", danger: true });
+    if (!ok) return;
     if (await run(() => apiClient.delete(`/api/v1/knowledge/documents/${doc.id}`), "The document was deleted.")) state.reload();
   };
 

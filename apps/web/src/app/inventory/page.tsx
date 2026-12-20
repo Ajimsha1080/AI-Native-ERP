@@ -5,6 +5,7 @@ import { Button, Kpis, Labeled, Loaded, Modal, Notice, Page, Panel, Table, formS
 import { Latest, formValues, money, quantity, type Product, type Warehouse } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Level {
   id: string;
@@ -31,6 +32,7 @@ export default function InventoryPage() {
   const warehouses = useLoad<Warehouse[]>("/api/v1/inventory/warehouses");
   const levels = useLoad<Level[]>("/api/v1/inventory/stock/levels");
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [form, setForm] = useState<Form | null>(null);
 
   const save = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -60,7 +62,8 @@ export default function InventoryPage() {
   };
 
   const archiveProduct = async (p: Product) => {
-    if (!window.confirm(`Archive product ${p.sku}?`)) return;
+    const ok = await confirm({ title: `Archive ${p.sku}?`, description: "Archived products are hidden from new orders and invoices.", confirmLabel: "Archive", danger: true });
+    if (!ok) return;
     if (await run(() => apiClient.post(`/api/v1/inventory/products/${p.id}/archive`), "The product was archived.")) {
       products.reload();
     }

@@ -5,6 +5,7 @@ import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, for
 import { formValues } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Provider {
   id: string;
@@ -46,6 +47,7 @@ export default function ConnectorsPage() {
   const connectors = useLoad<Connector[]>("/api/v1/connectors");
   const providers = useLoad<Provider[]>("/api/v1/connectors/available");
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [adding, setAdding] = useState<Provider | null>(null);
   const [logsFor, setLogsFor] = useState<Connector | null>(null);
   const logs = useLoad<SyncLogEntry[]>(logsFor ? `/api/v1/connectors/${logsFor.id}/sync-logs` : null);
@@ -93,7 +95,7 @@ export default function ConnectorsPage() {
                         <Button small disabled={busy} onClick={() => act(() => apiClient.post(`/api/v1/connectors/${c.id}/import`), "Import queued in the background.")}>Import records</Button>
                       )}
                       <Button small onClick={() => setLogsFor(c)}>Logs</Button>
-                      {isAdmin && <Button small danger disabled={busy} onClick={() => { if (window.confirm(`Disconnect ${c.name}? Its credentials are deleted.`)) act(() => apiClient.delete(`/api/v1/connectors/${c.id}`), "Disconnected."); }}>Disconnect</Button>}
+                      {isAdmin && <Button small danger disabled={busy} onClick={async () => { if (await confirm({ title: `Disconnect ${c.name}?`, description: "Its stored credentials will be permanently deleted.", confirmLabel: "Disconnect", danger: true })) act(() => apiClient.delete(`/api/v1/connectors/${c.id}`), "Disconnected."); }}>Disconnect</Button>}
                     </div>,
                   ] : []),
                 ],

@@ -11,8 +11,16 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
-  title: "Agentic ERP",
+  title: {
+    default: "Agentic ERP",
+    template: "%s · Agentic ERP",
+  },
   description: "Financial, operations, and AI-assisted ERP workspace with human-in-the-loop approvals.",
+  openGraph: {
+    title: "Agentic ERP",
+    description: "Financial, operations, and AI-assisted ERP workspace with human-in-the-loop approvals.",
+    type: "website",
+  },
 };
 
 export default function RootLayout({
