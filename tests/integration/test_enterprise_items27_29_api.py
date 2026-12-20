@@ -62,6 +62,12 @@ async def test_bank_fx_budgets_assets_api_and_cross_tenant_isolation():
         ).status_code == 404
 
         # ── Item 29: Budgets & Fixed Assets ──
+        r_acct = await client.post(
+            "/api/v1/accounting/accounts",
+            headers=h1,
+            json={"code": "5000", "name": "Operating Expenses", "account_type": "expense", "currency": "USD"},
+        )
+        assert r_acct.status_code == 201, r_acct.text
         r_b = await client.post(
             "/api/v1/accounting/budgets",
             headers=h1,

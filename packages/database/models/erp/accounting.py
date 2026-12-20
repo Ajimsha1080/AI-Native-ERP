@@ -199,9 +199,18 @@ class BankStatementLineRecord(Base):
     reference = Column(String(255), nullable=True)
     matched_payment_id = Column(PG_UUID(as_uuid=True), ForeignKey("payments.id", ondelete="SET NULL"), nullable=True)
     match_type = Column(String(20), nullable=True)  # "auto" | "manual"
+    dedup_key = Column(String(64), nullable=True)
 
     __table_args__ = (
         Index("ix_bank_stmt_line_org_date", "organization_id", "statement_date"),
+        UniqueConstraint("organization_id", "dedup_key", name="uix_bank_stmt_line_org_dedup"),
+        Index(
+            "uix_bank_stmt_line_org_payment",
+            "organization_id",
+            "matched_payment_id",
+            unique=True,
+            postgresql_where=(matched_payment_id.isnot(None)),
+        ),
     )
 
 

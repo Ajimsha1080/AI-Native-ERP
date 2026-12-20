@@ -4,10 +4,19 @@ Budgets vs actuals variance analysis and fixed assets straight-line depreciation
 All money math uses exact Decimal arithmetic.
 """
 
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Dict, List
+
+
+def _add_months(d: date, months: int) -> date:
+    total = (d.year * 12 + (d.month - 1)) + months
+    year, month = divmod(total, 12)
+    month += 1
+    day = min(d.day, monthrange(year, month)[1])
+    return date(year, month, day)
 
 
 def _q2(value: Decimal) -> Decimal:
@@ -79,6 +88,7 @@ class FixedAsset:
             book_value = _q2(self.cost - accumulated)
             schedule.append({
                 "month": month,
+                "date": _add_months(self.purchase_date, month - 1).isoformat(),
                 "depreciation": str(charge),
                 "accumulated_depreciation": str(accumulated),
                 "net_book_value": str(book_value),

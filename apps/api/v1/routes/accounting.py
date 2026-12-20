@@ -171,11 +171,15 @@ async def list_journal_entries(
 
 # ── Item 27: Bank Reconciliation (CSV) ──────────────────────────────────────
 
+import hashlib
+import re
+from calendar import monthrange
 from decimal import Decimal
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from packages.database.models.erp.accounting import (
     Account,
+    AccountType,
     BankStatementLineRecord,
     Budget,
     FXRate,
@@ -187,6 +191,38 @@ from packages.database.models.erp.sales import Invoice, Payment
 from packages.erp.bank_reconciliation import parse_bank_csv
 from packages.erp.budgets_assets import BudgetLine, FixedAsset, budget_vs_actuals
 from packages.erp.fx import FXRateTable
+
+
+_PERIOD_YEAR = re.compile(r"^(\d{4})$")
+_PERIOD_QUARTER = re.compile(r"^(\d{4})-Q([1-4])$")
+_PERIOD_MONTH = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+
+
+def _parse_period_bounds(period: str) -> tuple[date, date]:
+    p = (period or "").strip()
+    m = _PERIOD_YEAR.match(p)
+    if m:
+        y = int(m.group(1))
+        return date(y, 1, 1), date(y, 12, 31)
+    m = _PERIOD_QUARTER.match(p)
+    if m:
+        y, q = int(m.group(1)), int(m.group(2))
+        sm = (q - 1) * 3 + 1
+        em = sm + 2
+        return date(y, sm, 1), date(y, em, monthrange(y, em)[1])
+    m = _PERIOD_MONTH.match(p)
+    if m:
+        y, mo = int(m.group(1)), int(m.group(2))
+        return date(y, mo, 1), date(y, mo, monthrange(y, mo)[1])
+    raise HTTPException(
+        status_code=422,
+        detail=f"Invalid period '{period}'. Use YYYY, YYYY-Qn (Q1-Q4), or YYYY-MM.",
+    )
+
+
+def _line_dedup_key(statement_date: date, description: str, amount: Decimal, currency: str, reference: str, occ: int) -> str:
+    raw = f"{statement_date.isoformat()}|{description}|{amount:.2f}|{currency.upper()}|{reference}|#{occ}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 class BankCSVUploadRequest(BaseModel):
@@ -206,8 +242,43 @@ async def upload_bank_statement_csv(body: BankCSVUploadRequest, current_user: Ma
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # Compute occurrence-aware dedup keys so re-uploading the same file adds 0 rows,
+    # while two genuine identical lines within one file are both preserved.
+    counts: dict[tuple, int] = {}
+    keyed_lines: list[tuple[str, object]] = []
+    for l in sess.lines:
+        fp = (l.statement_date, l.description, l.amount, l.currency.upper(), l.reference or "")
+        occ = counts.get(fp, 0)
+        counts[fp] = occ + 1
+        keyed_lines.append((_line_dedup_key(l.statement_date, l.description, l.amount, l.currency, l.reference or "", occ), l))
+
+    candidate_keys = [k for k, _ in keyed_lines]
+    existing_keys = set(
+        (
+            await db.execute(
+                select(BankStatementLineRecord.dedup_key).where(
+                    BankStatementLineRecord.organization_id == current_user.org_id,
+                    BankStatementLineRecord.dedup_key.in_(candidate_keys),
+                )
+            )
+        ).scalars().all()
+    ) if candidate_keys else set()
+
+    new_keyed = [(k, l) for k, l in keyed_lines if k not in existing_keys]
+    sess.lines = [l for _, l in new_keyed]
+
     matched = 0
-    if body.auto_match:
+    if body.auto_match and sess.lines:
+        already_matched = set(
+            (
+                await db.execute(
+                    select(BankStatementLineRecord.matched_payment_id).where(
+                        BankStatementLineRecord.organization_id == current_user.org_id,
+                        BankStatementLineRecord.matched_payment_id.isnot(None),
+                    )
+                )
+            ).scalars().all()
+        )
         rows = (
             await db.execute(
                 select(Payment.id, Payment.amount, Payment.payment_date, Invoice.currency)
@@ -218,11 +289,12 @@ async def upload_bank_statement_csv(body: BankCSVUploadRequest, current_user: Ma
         payments = [
             {"id": str(pid), "amount": amt, "payment_date": pdate, "currency": curr or "USD"}
             for pid, amt, pdate, curr in rows
+            if pid not in already_matched
         ]
         matched = sess.auto_match(payments)
 
     records = []
-    for l in sess.lines:
+    for k, l in new_keyed:
         rec = BankStatementLineRecord(
             organization_id=current_user.org_id,
             statement_date=l.statement_date,
@@ -232,6 +304,7 @@ async def upload_bank_statement_csv(body: BankCSVUploadRequest, current_user: Ma
             reference=l.reference or None,
             matched_payment_id=UUID(l.matched_payment_id) if l.matched_payment_id else None,
             match_type=l.match_type,
+            dedup_key=k,
         )
         db.add(rec)
         records.append(rec)
@@ -292,13 +365,40 @@ async def manual_match_bank_line(line_id: UUID, body: ManualMatchRequest, curren
     ).scalar_one_or_none()
     if rec is None:
         raise HTTPException(status_code=404, detail="Bank statement line not found.")
-    pay = (
+    if rec.amount <= 0:
+        raise HTTPException(status_code=422, detail="Money-out bank lines cannot be matched to customer payments.")
+    pay_row = (
         await db.execute(
-            select(Payment).where(Payment.id == body.payment_id, Payment.organization_id == current_user.org_id)
+            select(Payment, Invoice.currency)
+            .join(Invoice, Invoice.id == Payment.invoice_id)
+            .where(Payment.id == body.payment_id, Payment.organization_id == current_user.org_id)
+        )
+    ).first()
+    if pay_row is None:
+        raise HTTPException(status_code=404, detail="Payment not found.")
+    pay, inv_currency = pay_row
+    pay_curr = (inv_currency or "USD").upper()
+    if pay_curr != (rec.currency or "USD").upper():
+        raise HTTPException(
+            status_code=422,
+            detail=f"Currency mismatch: bank line is {rec.currency}, payment is {pay_curr}.",
+        )
+    if Decimal(str(pay.amount)) != Decimal(str(rec.amount)):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Amount mismatch: bank line is {rec.amount}, payment is {pay.amount}.",
+        )
+    conflict = (
+        await db.execute(
+            select(BankStatementLineRecord.id).where(
+                BankStatementLineRecord.organization_id == current_user.org_id,
+                BankStatementLineRecord.matched_payment_id == pay.id,
+                BankStatementLineRecord.id != rec.id,
+            )
         )
     ).scalar_one_or_none()
-    if pay is None:
-        raise HTTPException(status_code=404, detail="Payment not found.")
+    if conflict is not None:
+        raise HTTPException(status_code=409, detail="This payment is already matched to another bank statement line.")
     rec.matched_payment_id = pay.id
     rec.match_type = "manual"
     await db.commit()
@@ -442,6 +542,17 @@ class FixedAssetCreateRequest(BaseModel):
 
 @router.post("/budgets", status_code=status.HTTP_201_CREATED)
 async def upsert_budget(body: BudgetUpsertRequest, current_user: Manager, db: TenantDB):
+    _parse_period_bounds(body.period)
+    acct = (
+        await db.execute(
+            select(Account.id).where(
+                Account.organization_id == current_user.org_id,
+                Account.code == body.account_code,
+            )
+        )
+    ).scalar_one_or_none()
+    if acct is None:
+        raise HTTPException(status_code=422, detail=f"Unknown account code '{body.account_code}'.")
     curr = body.currency.upper()
     existing = (
         await db.execute(
@@ -477,6 +588,8 @@ async def upsert_budget(body: BudgetUpsertRequest, current_user: Manager, db: Te
 
 @router.get("/budgets/variance")
 async def get_budget_variance(current_user: CurrentUser, db: TenantDB, period: Optional[str] = None):
+    if period:
+        _parse_period_bounds(period)
     q = select(Budget).where(Budget.organization_id == current_user.org_id)
     if period:
         q = q.where(Budget.period == period)
@@ -484,28 +597,38 @@ async def get_budget_variance(current_user: CurrentUser, db: TenantDB, period: O
     if not budget_rows:
         return []
 
-    actual_rows = (
-        await db.execute(
-            select(
-                Account.code,
-                Account.currency,
-                func.coalesce(func.sum(JournalLine.debit - JournalLine.credit), 0),
+    actuals: dict[tuple, Decimal] = {}
+    unique_periods = {b.period for b in budget_rows}
+    for p in unique_periods:
+        start_d, end_d = _parse_period_bounds(p)
+        actual_rows = (
+            await db.execute(
+                select(
+                    Account.code,
+                    Account.account_type,
+                    Account.currency,
+                    func.coalesce(func.sum(JournalLine.debit - JournalLine.credit), 0),
+                )
+                .join(JournalLine, JournalLine.account_id == Account.id)
+                .join(JournalEntry, JournalLine.entry_id == JournalEntry.id)
+                .where(
+                    Account.organization_id == current_user.org_id,
+                    JournalEntry.status == EntryStatus.POSTED,
+                    JournalEntry.entry_date >= start_d,
+                    JournalEntry.entry_date <= end_d,
+                )
+                .group_by(Account.code, Account.account_type, Account.currency)
             )
-            .join(JournalLine, JournalLine.account_id == Account.id)
-            .join(JournalEntry, JournalLine.entry_id == JournalEntry.id)
-            .where(
-                Account.organization_id == current_user.org_id,
-                JournalEntry.status == EntryStatus.POSTED,
-            )
-            .group_by(Account.code, Account.currency)
-        )
-    ).all()
-    actual_by_acct = {(code, (curr or "USD").upper()): Decimal(str(abs(val or 0))) for code, curr, val in actual_rows}
+        ).all()
+        for code, acct_type, curr, net_dr_minus_cr in actual_rows:
+            net = Decimal(str(net_dr_minus_cr or 0))
+            if acct_type in (AccountType.ASSET, AccountType.EXPENSE):
+                val = net
+            else:
+                val = -net  # credit-normal: revenue, liability, equity
+            actuals[(code, p, (curr or "USD").upper())] = val
+
     lines = [BudgetLine(b.account_code, b.period, b.currency, b.amount) for b in budget_rows]
-    actuals = {
-        (b.account_code, b.period, b.currency.upper()): actual_by_acct.get((b.account_code, b.currency.upper()), Decimal("0"))
-        for b in budget_rows
-    }
     return budget_vs_actuals(lines, actuals)
 
 

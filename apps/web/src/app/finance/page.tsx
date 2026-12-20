@@ -388,12 +388,22 @@ function BankReconciliation() {
   const state = useLoad<BankLine[]>("/api/v1/accounting/bank-statements");
   const { busy, notice, run } = useAction();
   const [importing, setImporting] = useState(false);
+  const [matching, setMatching] = useState<BankLine | null>(null);
 
   const importCsv = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const vals = formValues(e.currentTarget);
-    if (await run(() => apiClient.post("/api/v1/accounting/bank-statements/import", { csv_content: vals.csv_content, auto_match: true }), "Bank statement imported.")) {
+    if (await run(() => apiClient.post("/api/v1/accounting/bank-statements/upload", { csv_text: vals.csv_text, auto_match: true }), "Bank statement imported.")) {
       setImporting(false);
+      state.reload();
+    }
+  };
+  const matchPayment = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!matching) return;
+    const vals = formValues(e.currentTarget);
+    if (await run(() => apiClient.post(`/api/v1/accounting/bank-statements/${matching.id}/match`, { payment_id: vals.payment_id }), "Bank line matched.")) {
+      setMatching(null);
       state.reload();
     }
   };
@@ -418,7 +428,15 @@ function BankReconciliation() {
                   r.reference || "—",
                   money(r.amount, r.currency),
                   r.matched_payment_id ? <Status key="m" value={r.match_type || "matched"} /> : <span key="u" className="text-dim">Unmatched</span>,
-                  ...(canEdit ? [r.matched_payment_id ? <Button key="undo" small disabled={busy} onClick={() => undo(r.id)}>Undo</Button> : "—"] : []),
+                  ...(canEdit ? [
+                    r.matched_payment_id ? (
+                      <Button key="undo" small disabled={busy} onClick={() => undo(r.id)}>Undo</Button>
+                    ) : Number(r.amount) > 0 ? (
+                      <Button key="match" small disabled={busy} onClick={() => setMatching(r)}>Match</Button>
+                    ) : (
+                      "—"
+                    ),
+                  ] : []),
                 ],
               }))}
             />
@@ -429,10 +447,24 @@ function BankReconciliation() {
         <Modal title="Import Bank Statement CSV" onClose={() => setImporting(false)}>
           <form onSubmit={importCsv} style={formStyle}>
             <Labeled label="CSV Content" hint="Columns: date,description,amount,currency,reference (negative amounts are money out)">
-              <textarea name="csv_content" required rows={6} placeholder="2026-01-15,Acme Invoice Payment,500.00,USD,INV-1001" style={{ ...inputStyle, fontFamily: "monospace" }} />
+              <textarea name="csv_text" required rows={6} placeholder="2026-01-15,Acme Invoice Payment,500.00,USD,INV-1001" style={{ ...inputStyle, fontFamily: "monospace" }} />
             </Labeled>
             <Notice notice={notice} />
             <Button primary type="submit" disabled={busy}>Import & Auto-Match</Button>
+          </form>
+        </Modal>
+      )}
+      {matching && (
+        <Modal title="Match Bank Line to Payment" onClose={() => setMatching(null)}>
+          <form onSubmit={matchPayment} style={formStyle}>
+            <p className="text-sm text-dim">
+              Matching {money(matching.amount, matching.currency)} on {formatDate(matching.statement_date)} ({matching.description}).
+            </p>
+            <Labeled label="Payment ID" hint="Must match the exact amount and currency and not already be matched.">
+              <input name="payment_id" required placeholder="UUID of customer payment" style={inputStyle} />
+            </Labeled>
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Match</Button>
           </form>
         </Modal>
       )}
@@ -501,7 +533,7 @@ interface BudgetVarianceRow {
   account_code: string;
   period: string;
   currency: string;
-  budget: string;
+  budgeted: string;
   actual: string;
   variance: string;
 }
@@ -537,7 +569,7 @@ function Budgets() {
                   <span key="a" className="mono">{r.account_code}</span>,
                   r.period,
                   r.currency,
-                  money(r.budget, r.currency),
+                  money(r.budgeted, r.currency),
                   money(r.actual, r.currency),
                   money(r.variance, r.currency),
                 ],
@@ -576,8 +608,8 @@ interface DepreciationRow {
   month: number;
   date: string;
   depreciation: string;
-  accumulated: string;
-  book_value: string;
+  accumulated_depreciation: string;
+  net_book_value: string;
 }
 
 function FixedAssets() {
@@ -649,8 +681,8 @@ function FixedAssets() {
                     d.month,
                     d.date,
                     money(d.depreciation, scheduleFor.currency),
-                    money(d.accumulated, scheduleFor.currency),
-                    money(d.book_value, scheduleFor.currency),
+                    money(d.accumulated_depreciation, scheduleFor.currency),
+                    money(d.net_book_value, scheduleFor.currency),
                   ],
                 }))}
               />
