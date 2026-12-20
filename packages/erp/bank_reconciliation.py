@@ -44,7 +44,8 @@ class ReconciliationSession:
                     continue
                 if str(pay.get("currency", "USD")).upper() != line.currency:
                     continue
-                if Decimal(str(pay["amount"])) != abs(line.amount):
+                # Money out (negative bank statement lines) must NEVER match incoming customer payments.
+                if line.amount <= 0 or Decimal(str(pay["amount"])) != line.amount:
                     continue
                 pay_date = pay["payment_date"]
                 if isinstance(pay_date, str):
