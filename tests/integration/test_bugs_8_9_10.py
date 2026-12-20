@@ -16,8 +16,6 @@ from packages.database.models.erp.inventory import StockLevel
 from packages.database.models.erp.sales import Customer, Invoice, InvoiceStatus
 from packages.database.tenant_context import set_tenant_context
 
-pytestmark = pytest.mark.asyncio
-
 
 async def _make_org():
     org_id, user_id = uuid4(), uuid4()
@@ -45,6 +43,7 @@ async def _make_org():
     return org_id, user_id, {"Authorization": f"Bearer {token}"}
 
 
+@pytest.mark.asyncio
 async def test_dashboard_home_returns_real_summary_counts():
     org_id, _, headers = await _make_org()
     async with AsyncSessionLocal() as session:
@@ -90,6 +89,7 @@ async def test_dashboard_home_returns_real_summary_counts():
         assert d["active_agents"] >= 1
 
 
+@pytest.mark.asyncio
 async def test_update_action_rejects_direct_amount_for_line_based_actions():
     org_id, user_id, headers = await _make_org()
     async with AsyncSessionLocal() as session:
