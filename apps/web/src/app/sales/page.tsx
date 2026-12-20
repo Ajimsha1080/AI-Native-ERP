@@ -25,29 +25,54 @@ interface SalesOrder {
   lines: { id: string; product_id: string; quantity: string; quantity_shipped?: string; line_total: string }[];
 }
 
+interface CreditNote {
+  id: string;
+  credit_note_number: string;
+  invoice_id: string | null;
+  customer_id: string;
+  issue_date: string;
+  status: string;
+  total_amount: string;
+  currency: string;
+  refunds?: { id: string; amount: string }[];
+}
+
+interface ArAging {
+  as_of: string;
+  by_currency: Record<string, Record<string, string>>;
+  items: { invoice_id: string; invoice_number: string; customer_name: string | null; due_date: string; currency: string; outstanding: string; bucket: string; days_past_due: number }[];
+}
+
 type Form =
   | { kind: "customer" }
   | { kind: "edit_customer"; customer: Customer }
   | { kind: "order" }
   | { kind: "ship"; order: SalesOrder }
-  | { kind: "return"; order: SalesOrder };
+  | { kind: "return"; order: SalesOrder }
+  | { kind: "refund"; creditNote: CreditNote };
 
 export default function SalesPage() {
   const { canPerform } = useAuth();
   const canEdit = canPerform(["owner", "admin", "manager"]);
   const orders = useLoad<SalesOrder[]>("/api/v1/sales/orders?page_size=100");
   const customers = useLoad<Customer[]>("/api/v1/sales/customers?page_size=100");
+  const creditNotes = useLoad<CreditNote[]>("/api/v1/sales/credit-notes?page_size=100");
+  const arAging = useLoad<ArAging>("/api/v1/sales/aging");
   const products = useLoad<Product[]>("/api/v1/inventory/products?page_size=100");
   const warehouses = useLoad<Warehouse[]>("/api/v1/inventory/warehouses");
   const { busy, notice, run } = useAction();
   const [form, setForm] = useState<Form | null>(null);
   const [lines, setLines] = useState(() => [newLine()]);
+  const [pendingNotice, setPendingNotice] = useState<string | null>(null);
 
   const change = async (action: () => Promise<unknown>, text: string) => {
+    setPendingNotice(null);
     if (await run(action, text)) {
       setForm(null);
       orders.reload();
       customers.reload();
+      creditNotes.reload();
+      arAging.reload();
     }
   };
   const step = (order: SalesOrder, name: string, text: string, body?: object) => change(() => apiClient.post(`/api/v1/sales/orders/${order.id}/${name}`, body), text);
@@ -57,6 +82,27 @@ export default function SalesPage() {
     const values = formValues(e.currentTarget);
     if (form.kind === "customer") return change(() => apiClient.post("/api/v1/sales/customers", values), "The customer was created.");
     if (form.kind === "edit_customer") return change(() => apiClient.patch(`/api/v1/sales/customers/${form.customer.id}`, values), "The customer was updated.");
+    if (form.kind === "refund") {
+      return (async () => {
+        setPendingNotice(null);
+        const res = await apiClient.post<{ action_id?: string; detail?: string }>("/api/v1/sales/refunds", {
+          credit_note_id: form.creditNote.id,
+          amount: values.amount,
+          refund_date: values.refund_date,
+          method: values.method,
+          reference: values.reference || undefined,
+          notes: values.notes || undefined,
+        });
+        setForm(null);
+        if (res && res.action_id) {
+          setPendingNotice(`Waiting for second-person approval: ${res.detail || `Approval #${res.action_id}`}`);
+        } else {
+          setPendingNotice("The refund was recorded.");
+        }
+        creditNotes.reload();
+        arAging.reload();
+      })();
+    }
     if (form.kind === "ship") {
       const shipLines = form.order.lines
         .filter((l) => Number(values[`line-${l.id}`]) > 0)
@@ -92,7 +138,62 @@ export default function SalesPage() {
         <Button primary onClick={() => { setLines([newLine()]); setForm({ kind: "order" }); }}>New order</Button>
       </>
     )}>
-      <Notice notice={notice} />
+      <Notice notice={pendingNotice ? { kind: "ok", text: pendingNotice } : notice} />
+      <Panel title="Receivables Aging">
+        <Loaded state={arAging}>
+          {(aging) => {
+            const entries = Object.entries(aging.by_currency || {});
+            return (
+              <Table
+                empty="No open receivables."
+                head={["Currency", "Current", "1–30 days", "31–60 days", "61–90 days", "90+ days", "Total"]}
+                rows={entries.map(([curr, b]) => ({
+                  key: curr,
+                  cells: [
+                    curr,
+                    money(Number(b.current || 0), curr),
+                    money(Number(b["1_30"] || 0), curr),
+                    money(Number(b["31_60"] || 0), curr),
+                    money(Number(b["61_90"] || 0), curr),
+                    money(Number(b["90_plus"] || 0), curr),
+                    <strong key="t">{money(Number(b.total || 0), curr)}</strong>,
+                  ],
+                }))}
+              />
+            );
+          }}
+        </Loaded>
+      </Panel>
+      <Panel title="Credit Notes">
+        <Loaded state={creditNotes}>
+          {(list) => (
+            <Table
+              empty="No credit notes yet."
+              head={["Number", "Date", "Total", "Linked Invoice", "Status", ...(canEdit ? ["Actions"] : [])]}
+              rows={list.map((cn) => ({
+                key: cn.id,
+                cells: [
+                  <span key="n" className="mono">{cn.credit_note_number}</span>,
+                  formatDate(cn.issue_date),
+                  money(Number(cn.total_amount), cn.currency),
+                  cn.invoice_id ? cn.invoice_id.slice(0, 8) : "Standalone (2nd-person approval)",
+                  <Status key="s" value={cn.status} />,
+                  ...(canEdit ? [
+                    <div key="a" style={{ display: "flex", gap: "6px" }}>
+                      {cn.status === "draft" && (
+                        <Button small disabled={busy} onClick={() => change(() => apiClient.post(`/api/v1/sales/credit-notes/${cn.id}/issue`), "The credit note was issued.")}>Issue</Button>
+                      )}
+                      {cn.status === "issued" && (
+                        <Button small disabled={busy} onClick={() => setForm({ kind: "refund", creditNote: cn })}>Refund</Button>
+                      )}
+                    </div>,
+                  ] : []),
+                ],
+              }))}
+            />
+          )}
+        </Loaded>
+      </Panel>
       <Panel title="Orders">
         <Loaded state={orders}>
           {(list) => (
@@ -164,7 +265,9 @@ export default function SalesPage() {
                   ? "New order"
                   : form.kind === "return"
                     ? `Return for ${form.order.order_number}`
-                    : `Ship ${form.order.order_number}`
+                    : form.kind === "refund"
+                      ? `Refund ${form.creditNote.credit_note_number}`
+                      : `Ship ${form.order.order_number}`
           }
           onClose={() => setForm(null)}
         >
@@ -224,6 +327,17 @@ export default function SalesPage() {
                     </Labeled>
                   );
                 })}
+              </>
+            )}
+            {form.kind === "refund" && (
+              <>
+                <Labeled label="Amount" hint={form.creditNote.invoice_id ? "Refunds over your org limit wait for a second person." : "Standalone refunds always wait for a second person."}>
+                  <input name="amount" type="number" step="0.01" min="0.01" required defaultValue={form.creditNote.total_amount} style={inputStyle} />
+                </Labeled>
+                <Labeled label="Refund date"><input name="refund_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+                <Labeled label="Method"><input name="method" required defaultValue="wire" style={inputStyle} /></Labeled>
+                <Labeled label="Reference (optional)"><input name="reference" style={inputStyle} /></Labeled>
+                <Labeled label="Notes (optional)"><input name="notes" style={inputStyle} /></Labeled>
               </>
             )}
             <Notice notice={notice} />
