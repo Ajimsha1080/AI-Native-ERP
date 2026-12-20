@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, formStyle, formatDate, inputStyle, useAction, useLoad } from "@/components/ui";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Organization {
   id: string;
@@ -141,6 +142,7 @@ function Team() {
   const [page, setPage] = useState(1);
   const state = useLoad<{ items: Member[]; total: number }>(`/api/v1/users?page=${page}&page_size=20`);
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [inviting, setInviting] = useState(false);
   const [invite, setInvite] = useState(EMPTY_INVITE);
 
@@ -207,13 +209,13 @@ function Team() {
                         ...(isAdmin ? [editable ? (
                           <div key="a" style={{ display: "flex", gap: "6px" }}>
                             {m.mfa_enabled && (
-                              <Button small disabled={busy} onClick={() => {
-                                if (window.confirm(`Remove the second factor of ${m.email}?`))
+                              <Button small disabled={busy} onClick={async () => {
+                                if (await confirm({ title: "Reset second factor?", description: `Remove the authenticator second factor for ${m.email}?`, confirmLabel: "Reset", danger: true }))
                                   change(() => apiClient.post(`/api/v1/users/${m.id}/mfa/reset`), "Second factor removed.");
                               }}>Reset second factor</Button>
                             )}
-                            <Button small danger disabled={busy} onClick={() => {
-                              if (window.confirm(`Remove ${m.email} from this workspace?`))
+                            <Button small danger disabled={busy} onClick={async () => {
+                              if (await confirm({ title: `Remove ${m.email}?`, description: "They will immediately lose access to this workspace.", confirmLabel: "Remove", danger: true }))
                                 change(() => apiClient.delete(`/api/v1/users/${m.id}`), "Member removed.");
                             }}>Remove</Button>
                           </div>

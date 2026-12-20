@@ -5,6 +5,7 @@ import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, for
 import { Latest, OrderLines, formValues, money, newLine, quantity, today, type Product, type Warehouse } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Vendor {
   id: string;
@@ -59,6 +60,7 @@ export default function ProcurementPage() {
   const products = useLoad<Product[]>("/api/v1/inventory/products?page_size=100");
   const warehouses = useLoad<Warehouse[]>("/api/v1/inventory/warehouses");
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [form, setForm] = useState<Form | null>(null);
   const [lines, setLines] = useState(() => [newLine()]);
 
@@ -132,8 +134,8 @@ export default function ProcurementPage() {
                         {o.status === "draft" && <Button small disabled={busy} onClick={() => change(() => apiClient.post(`/api/v1/purchasing/orders/${o.id}/approve`), "The order is approved.")}>Approve</Button>}
                         {["sent", "acknowledged", "partially_received"].includes(o.status) && <Button small disabled={busy} onClick={() => setForm({ kind: "receive", order: o })}>Receive goods</Button>}
                         {["draft", "sent", "acknowledged"].includes(o.status) && (
-                          <Button small danger disabled={busy} onClick={() => {
-                            if (window.confirm(`Cancel order ${o.po_number}?`)) change(() => apiClient.post(`/api/v1/purchasing/orders/${o.id}/cancel`), "The order is cancelled.");
+                          <Button small danger disabled={busy} onClick={async () => {
+                            if (await confirm({ title: `Cancel order ${o.po_number}?`, description: "This purchase order will be marked cancelled.", confirmLabel: "Cancel order", danger: true })) change(() => apiClient.post(`/api/v1/purchasing/orders/${o.id}/cancel`), "The order is cancelled.");
                           }}>Cancel</Button>
                         )}
                       </div>,
@@ -215,8 +217,8 @@ export default function ProcurementPage() {
                   ...(canEdit ? [
                     <div key="a" style={{ display: "flex", gap: "6px" }}>
                       <Button small disabled={busy} onClick={() => setForm({ kind: "edit_vendor", vendor: v })}>Edit</Button>
-                      {v.is_active !== 0 && <Button small danger disabled={busy} onClick={() => {
-                        if (window.confirm(`Archive vendor ${v.name}?`)) change(() => apiClient.post(`/api/v1/purchasing/vendors/${v.id}/archive`), "The vendor was archived.");
+                      {v.is_active !== 0 && <Button small danger disabled={busy} onClick={async () => {
+                        if (await confirm({ title: `Archive vendor ${v.name}?`, description: "Archived vendors are hidden from new purchase orders.", confirmLabel: "Archive", danger: true })) change(() => apiClient.post(`/api/v1/purchasing/vendors/${v.id}/archive`), "The vendor was archived.");
                       }}>Archive</Button>}
                     </div>,
                   ] : []),

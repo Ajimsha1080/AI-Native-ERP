@@ -5,6 +5,7 @@ import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, for
 import { Latest, formValues, money, today } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Invoice {
   id: string;
@@ -81,6 +82,7 @@ function Invoices() {
   const state = useLoad<Invoice[]>("/api/v1/sales/invoices?page_size=100");
   const customers = useLoad<{ id: string; name: string }[]>("/api/v1/sales/customers?page_size=100");
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [creating, setCreating] = useState(false);
   const [paying, setPaying] = useState<Invoice | null>(null);
   const [lines, setLines] = useState([1]);
@@ -133,8 +135,8 @@ function Invoices() {
                         {i.status === "draft" && <Button small disabled={busy} onClick={() => change(() => apiClient.post(`/api/v1/sales/invoices/${i.id}/send`), "The invoice is booked as sent.")}>Mark as sent</Button>}
                         {!["paid", "void"].includes(i.status) && <Button small disabled={busy} onClick={() => setPaying(i)}>Record payment</Button>}
                         {!["paid", "void"].includes(i.status) && i.payments.length === 0 && (
-                          <Button small danger disabled={busy} onClick={() => {
-                            if (window.confirm(`Void invoice ${i.invoice_number}? This cannot be undone.`)) change(() => apiClient.post(`/api/v1/sales/invoices/${i.id}/void`), "The invoice is void.");
+                          <Button small danger disabled={busy} onClick={async () => {
+                            if (await confirm({ title: `Void invoice ${i.invoice_number}?`, description: "This cannot be undone.", confirmLabel: "Void invoice", danger: true })) change(() => apiClient.post(`/api/v1/sales/invoices/${i.id}/void`), "The invoice is void.");
                           }}>Void</Button>
                         )}
                       </div>,
@@ -259,6 +261,7 @@ function Ledger() {
   const accounts = useLoad<Account[]>("/api/v1/accounting/accounts?page_size=100");
   const entries = useLoad<Entry[]>("/api/v1/accounting/journal-entries?page_size=100");
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [form, setForm] = useState<"account" | "entry" | "close" | null>(null);
   const [lines, setLines] = useState([1, 2]);
 
@@ -316,8 +319,8 @@ function Ledger() {
                       e.status === "draft"
                         ? <Button key="p" small disabled={busy} onClick={() => submit(() => apiClient.post(`/api/v1/accounting/journal-entries/${e.id}/post`), "The entry is posted.")}>Post</Button>
                         : e.status === "posted" && !e.reversal_of_id && !reversed.has(e.id) && !e.reference?.includes(":")
-                          ? <Button key="r" small danger disabled={busy} onClick={() => {
-                              if (window.confirm("Post a reversing entry dated today?")) submit(() => apiClient.post(`/api/v1/accounting/journal-entries/${e.id}/reverse`, { entry_date: today() }), "The entry is reversed.");
+                          ? <Button key="r" small danger disabled={busy} onClick={async () => {
+                              if (await confirm({ title: "Reverse journal entry?", description: "A reversing entry dated today will be posted.", confirmLabel: "Reverse", danger: true })) submit(() => apiClient.post(`/api/v1/accounting/journal-entries/${e.id}/reverse`, { entry_date: today() }), "The entry is reversed.");
                             }}>Reverse</Button>
                           : "—",
                     ] : []),

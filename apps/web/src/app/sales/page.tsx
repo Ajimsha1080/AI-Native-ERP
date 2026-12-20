@@ -5,6 +5,7 @@ import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, for
 import { Latest, OrderLines, formValues, money, newLine, quantity, today, type Product, type Warehouse } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Customer {
   id: string;
@@ -61,6 +62,7 @@ export default function SalesPage() {
   const products = useLoad<Product[]>("/api/v1/inventory/products?page_size=100");
   const warehouses = useLoad<Warehouse[]>("/api/v1/inventory/warehouses");
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [form, setForm] = useState<Form | null>(null);
   const [lines, setLines] = useState(() => [newLine()]);
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
@@ -214,7 +216,7 @@ export default function SalesPage() {
                         {o.status === "shipped" && <Button small disabled={busy} onClick={() => step(o, "deliver", "The order is delivered.")}>Mark delivered</Button>}
                         {["partially_shipped", "shipped", "delivered"].includes(o.status) && <Button small disabled={busy} onClick={() => setForm({ kind: "return", order: o })}>Return</Button>}
                         {["draft", "confirmed"].includes(o.status) && (
-                          <Button small danger disabled={busy} onClick={() => { if (window.confirm(`Cancel order ${o.order_number}?`)) step(o, "cancel", "The order is cancelled."); }}>Cancel</Button>
+                          <Button small danger disabled={busy} onClick={async () => { if (await confirm({ title: `Cancel order ${o.order_number}?`, description: "This sales order will be marked cancelled.", confirmLabel: "Cancel order", danger: true })) step(o, "cancel", "The order is cancelled."); }}>Cancel</Button>
                         )}
                       </div>,
                     ] : []),
@@ -242,8 +244,8 @@ export default function SalesPage() {
                   ...(canEdit ? [
                     <div key="a" style={{ display: "flex", gap: "6px" }}>
                       <Button small disabled={busy} onClick={() => setForm({ kind: "edit_customer", customer: c })}>Edit</Button>
-                      {c.is_active !== 0 && <Button small danger disabled={busy} onClick={() => {
-                        if (window.confirm(`Archive customer ${c.name}?`)) change(() => apiClient.post(`/api/v1/sales/customers/${c.id}/archive`), "The customer was archived.");
+                      {c.is_active !== 0 && <Button small danger disabled={busy} onClick={async () => {
+                        if (await confirm({ title: `Archive customer ${c.name}?`, description: "Archived customers are hidden from new orders.", confirmLabel: "Archive", danger: true })) change(() => apiClient.post(`/api/v1/sales/customers/${c.id}/archive`), "The customer was archived.");
                       }}>Archive</Button>}
                     </div>,
                   ] : []),

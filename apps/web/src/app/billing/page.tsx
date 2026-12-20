@@ -4,6 +4,7 @@ import { Button, Kpis, Loaded, Notice, Page, Panel, Status, Table, formatDate, u
 import { money } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Quotas {
   plan: string;
@@ -33,6 +34,7 @@ export default function BillingPage() {
   const { canPerform } = useAuth();
   const isAdmin = canPerform(["owner", "admin"]);
   const quotas = useLoad<Quotas>("/api/v1/billing/quotas");
+  const confirm = useConfirm();
   const receipts = useLoad<Receipt[]>(isAdmin ? "/api/v1/billing/invoices" : null);
   const { busy, notice, run } = useAction();
 
@@ -73,8 +75,8 @@ export default function BillingPage() {
                 </div>
                 {q.plan !== "free" && (
                   <div style={{ marginTop: "16px" }}>
-                    <Button danger disabled={busy} onClick={() => {
-                      if (window.confirm("Cancel the subscription at the end of the paid period?")) run(() => apiClient.post("/api/v1/billing/cancel"), "The subscription ends with the paid period.");
+                    <Button danger disabled={busy} onClick={async () => {
+                      if (await confirm({ title: "Cancel subscription?", description: "Your subscription will end at the end of the paid period.", confirmLabel: "Cancel subscription", danger: true })) run(() => apiClient.post("/api/v1/billing/cancel"), "The subscription ends with the paid period.");
                     }}>Cancel subscription</Button>
                   </div>
                 )}

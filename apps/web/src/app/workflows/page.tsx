@@ -5,6 +5,7 @@ import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, for
 import { formValues } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { useConfirm } from "@/components/ds/ConfirmDialog";
 
 interface Workflow {
   id: string;
@@ -34,6 +35,7 @@ export default function WorkflowsPage() {
   const canEdit = canPerform(["owner", "admin", "manager"]);
   const state = useLoad<Workflow[]>("/api/v1/workflows");
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [creating, setCreating] = useState(false);
   const [steps, setSteps] = useState([1]);
   const [history, setHistory] = useState<Workflow | null>(null);
@@ -77,7 +79,7 @@ export default function WorkflowsPage() {
                       <>
                         <Button small disabled={busy || w.status !== "active"} onClick={() => execute(w)}>Run now</Button>
                         <Button small disabled={busy} onClick={() => act(() => apiClient.put(`/api/v1/workflows/${w.id}`, { status: w.status === "active" ? "paused" : "active" }), "Saved.")}>{w.status === "active" ? "Pause" : "Activate"}</Button>
-                        <Button small danger disabled={busy} onClick={() => { if (window.confirm(`Delete ${w.name} and its history?`)) act(() => apiClient.delete(`/api/v1/workflows/${w.id}`), "The workflow was deleted."); }}>Delete</Button>
+                        <Button small danger disabled={busy} onClick={async () => { if (await confirm({ title: `Delete ${w.name}?`, description: "This workflow and its execution history will be permanently deleted.", confirmLabel: "Delete", danger: true })) act(() => apiClient.delete(`/api/v1/workflows/${w.id}`), "The workflow was deleted."); }}>Delete</Button>
                       </>
                     )}
                   </div>,
