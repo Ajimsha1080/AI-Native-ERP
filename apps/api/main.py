@@ -39,8 +39,6 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info(f"Starting {settings.app_name} v{settings.app_version} in {settings.environment} mode")
     configure_otel(service_name=f"{settings.app_name}-api", app=app)
-    from packages.storage.object_store import validate_storage_configuration
-    validate_storage_configuration()
 
     # 1. Verify Row-Level Security (RLS) policies are active on all tenant tables (PostgreSQL only)
     if not is_sqlite:
@@ -96,6 +94,11 @@ async def lifespan(app: FastAPI):
     from packages.billing.stripe_client import validate_stripe_configuration
     validate_stripe_configuration()
     logger.info("Stripe billing configuration verified")
+
+    # 5b. Verify Object Storage Configuration (fail-fast in production or STORAGE_TYPE=s3)
+    from packages.storage.object_store import validate_storage_configuration
+    validate_storage_configuration()
+    logger.info("Object storage configuration verified")
     if settings.is_production:
         if "localhost" in settings.frontend_url:
             raise RuntimeError(
