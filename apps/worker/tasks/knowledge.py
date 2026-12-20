@@ -148,3 +148,33 @@ async def process_document_task(
         )
 
     return {"status": "indexed", "document_id": document_id, "chunks_indexed": len(chunks)}
+
+
+@async_task(bind=True, name="knowledge.recover_stuck_documents")
+async def recover_stuck_documents_task(self, organization_id: str, timeout_minutes: int = 15) -> Dict[str, Any]:
+    """Mark documents stuck in 'processing' past timeout_minutes as failed so users can retry."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+
+    org_id = UUID(organization_id)
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=timeout_minutes)).replace(tzinfo=None)
+    recovered = 0
+    async with tenant_session(org_id) as session:
+        stuck = (
+            await session.execute(
+                select(KnowledgeDocument)
+                .join(Document, Document.id == KnowledgeDocument.document_id)
+                .where(
+                    Document.organization_id == org_id,
+                    KnowledgeDocument.status == "processing",
+                    KnowledgeDocument.updated_at < cutoff,
+                )
+            )
+        ).scalars().all()
+        for kd in stuck:
+            kd.status = "failed"
+            kd.is_indexed = False
+            kd.processing_error = "Worker interrupted while processing; please retry."
+            recovered += 1
+        await session.commit()
+    return {"organization_id": organization_id, "recovered": recovered}
