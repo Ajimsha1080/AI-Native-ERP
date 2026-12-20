@@ -152,18 +152,35 @@ jobs:
           aws ecs wait services-stable --cluster "$CLUSTER_NAME" --services \
             "$PREFIX-erp-api-service" "$PREFIX-erp-web-service" "$PREFIX-erp-worker-service" "$PREFIX-erp-beat-service"
 
-      - name: Rollback ECS Services on Failure
-        if: failure() && steps.wait-stable.outcome == 'failure'
-        run: |
-          echo "Deployment failed to stabilize; rolling back all services to previous task definitions..."
-          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-api-service" --task-definition "${{ steps.register-tds.outputs.prev_api }}" --force-new-deployment
-          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-web-service" --task-definition "${{ steps.register-tds.outputs.prev_web }}" --force-new-deployment
-          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-worker-service" --task-definition "${{ steps.register-tds.outputs.prev_worker }}" --force-new-deployment
-          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-beat-service" --task-definition "${{ steps.register-tds.outputs.prev_beat }}" --force-new-deployment
+          # A circuit-breaker rollback makes services-stable succeed on the OLD revision.
+          # Explicitly verify every service runs the NEW task definition revision.
+          for pair in \
+            "$PREFIX-erp-api-service:${{ steps.register-tds.outputs.api_td }}" \
+            "$PREFIX-erp-web-service:${{ steps.register-tds.outputs.web_td }}" \
+            "$PREFIX-erp-worker-service:${{ steps.register-tds.outputs.worker_td }}" \
+            "$PREFIX-erp-beat-service:${{ steps.register-tds.outputs.beat_td }}"; do
+            svc="${pair%%:*}"
+            expected="${pair#*:}"
+            actual=$(aws ecs describe-services --cluster "$CLUSTER_NAME" --services "$svc" --query 'services[0].taskDefinition' --output text)
+            if [ "$actual" != "$expected" ]; then
+              echo "ERROR: $svc is running $actual instead of expected $expected (possible circuit-breaker rollback)."
+              exit 1
+            fi
+          done
 
       - name: Verify API Health Check via Load Balancer
+        id: health-check
         run: |
           ALB_URL="${{ secrets.ALB_DNS_NAME }}"
           if [ -n "$ALB_URL" ]; then
             curl --fail --retry 5 --retry-delay 10 "https://$ALB_URL/health" || curl --fail --retry 5 --retry-delay 10 "http://$ALB_URL/health"
           fi
+
+      - name: Rollback ECS Services on Failure
+        if: failure() && steps.register-tds.outcome == 'success'
+        run: |
+          echo "Deployment failed; rolling back all services to previous task definitions..."
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-api-service" --task-definition "${{ steps.register-tds.outputs.prev_api }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-web-service" --task-definition "${{ steps.register-tds.outputs.prev_web }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-worker-service" --task-definition "${{ steps.register-tds.outputs.prev_worker }}" --force-new-deployment
+          aws ecs update-service --cluster "$CLUSTER_NAME" --service "$PREFIX-erp-beat-service" --task-definition "${{ steps.register-tds.outputs.prev_beat }}" --force-new-deployment
