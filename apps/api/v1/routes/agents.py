@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from packages.agents.base import AgentUnavailableError, BaseAgent
 from packages.billing.plan_limits import PlanLimitEnforcer
-from packages.billing.usage import LLMUsage, record_agent_run
+from packages.billing.usage import LLMUsage
 from packages.database.models import (
     Agent, AgentExecution, AgentExecutionStatus, AgentStatus, AgentTool, AgentType,
     AuditEvent, AuditEventType, BusinessUnit, Tool, Workspace
@@ -383,8 +383,17 @@ async def execute_agent(
     if agent.status in (AgentStatus.PAUSED, AgentStatus.ARCHIVED):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Agent is {agent.status.value}")
 
+    from packages.billing.usage import finalize_reservation
+
     org_id = current_user.organization_id
-    await PlanLimitEnforcer.check_token_budget(db, org_id)
+    reservation_id = await PlanLimitEnforcer.reserve_tokens(
+        db,
+        org_id,
+        tokens_requested=100,
+        user_id=current_user.id,
+        graph_name=f"agent:{agent.slug}",
+        prompt=execution_data.prompt,
+    )
 
     execution = AgentExecution(
         agent_id=agent_uuid,
@@ -412,6 +421,9 @@ async def execute_agent(
         org_id, user_id=current_user.id, agent_id=agent_uuid, readable_departments=current_user.readable_departments
     )
     usage = LLMUsage()
+    final_status = "failed"
+    final_output = None
+    elapsed = 0.0
     try:
         result = await runner.execute_task(execution_data.prompt, tools, context=execution_data.context)
         usage = result["usage"] or usage
@@ -421,15 +433,28 @@ async def execute_agent(
         execution.error_message = result["output"] if blocked else None
         execution.execution_steps = result["tool_calls"]
         execution.tools_used = sorted({call["tool"] for call in result["tool_calls"]})
+        final_status = execution.status.value
+        final_output = execution.output
     except AgentUnavailableError as exc:
         usage = getattr(exc, "usage", usage)
         execution.status = AgentExecutionStatus.FAILED
         execution.error_message = str(exc)
+        final_status = "failed"
+    finally:
+        execution.completed_at = _utc_now()
+        elapsed = (execution.completed_at - execution.started_at).total_seconds()
+        await finalize_reservation(
+            org_id,
+            reservation_id,
+            usage,
+            prompt=execution_data.prompt,
+            response=final_output,
+            latency_ms=int(elapsed * 1000),
+            status=final_status,
+        )
 
     execution.prompt_tokens = usage.input_tokens
     execution.output_tokens = usage.output_tokens
-    execution.completed_at = _utc_now()
-    elapsed = (execution.completed_at - execution.started_at).total_seconds()
     execution.duration_seconds = round(elapsed)
     succeeded = execution.status == AgentExecutionStatus.COMPLETED
 
@@ -451,10 +476,6 @@ async def execute_agent(
     )
     await db.commit()
     await db.refresh(execution)
-    await record_agent_run(
-        org_id, current_user.id, f"agent:{agent.slug}", execution_data.prompt, execution.output, usage,
-        int(elapsed * 1000), status=execution.status.value,
-    )
     return execution
 
 

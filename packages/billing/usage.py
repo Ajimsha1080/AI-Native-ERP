@@ -121,8 +121,9 @@ async def finalize_reservation(
     response: Optional[str] = None,
     latency_ms: int = 0,
     status: str = "completed",
+    session_id: Optional[str] = None,
 ) -> None:
-    """Replace a reserved token estimate with the actual LLM usage."""
+    """Replace a reserved token estimate with the actual LLM usage (never expires once finalized)."""
     from packages.database.core import AsyncSessionLocal
     from packages.database.tenant_context import set_tenant_context
 
@@ -139,6 +140,8 @@ async def finalize_reservation(
                 run.prompt = prompt
             if response is not None:
                 run.response = response
+            if session_id is not None:
+                run.session_id = session_id
             await session.commit()
 
 

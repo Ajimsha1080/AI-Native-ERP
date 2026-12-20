@@ -810,7 +810,7 @@ async def stream_command(
     Real Server-Sent Events (SSE) Agent Token Stream scoped to authenticated tenant.
     Dispatches to LangGraph multi-agent orchestrator.
     """
-    from packages.agents.graph.graph import check_token_budget, run_erp_agent
+    from packages.agents.graph.graph import reserve_token_budget, run_erp_agent
     from packages.ai.litellm_gateway import llm_configured
 
     if not llm_configured():
@@ -821,8 +821,10 @@ async def stream_command(
     is_safe, sanitized_query, rejection_reason = guardrails.validate_input_query(query)
     if not is_safe:
         raise HTTPException(status_code=422, detail=rejection_reason)
-    # Checked before streaming starts, while an error status can still be sent
-    await check_token_budget(current_user.org_id)
+    # Reserve atomically before streaming starts, while an error status can still be sent
+    reservation_id = await reserve_token_budget(
+        current_user.org_id, user_id=current_user.user_id, graph_name="dashboard_stream", prompt=sanitized_query
+    )
     # Release DB connection before streaming / waiting on the AI model
     await db.commit()
 
@@ -835,6 +837,7 @@ async def stream_command(
                 user_role=current_user.role,
                 prompt=sanitized_query,
                 readable_departments=current_user.readable_departments,
+                reservation_id=reservation_id,
             )
         except Exception:
             logger.exception("Streamed command failed")

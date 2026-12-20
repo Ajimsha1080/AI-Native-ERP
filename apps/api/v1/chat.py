@@ -21,7 +21,7 @@ from packages.agents.agent_runtime import agent_runtime, AgentRuntimeResponse
 from packages.agents.base import AgentUnavailableError
 from packages.ai.litellm_gateway import llm_configured
 from packages.auth.dependencies import CurrentUser
-from packages.billing.usage import record_agent_run, track_llm_usage
+from packages.billing.usage import track_llm_usage
 from packages.database.models.erp.agent_runs import AgentRun
 from packages.database.tenant_context import TenantDB
 
@@ -89,7 +89,11 @@ async def chat_with_agent(
     org_id = current_user.org_id
 
     from packages.billing.plan_limits import PlanLimitEnforcer
-    await PlanLimitEnforcer.check_token_budget(db, org_id, tokens_requested=100)
+    from packages.billing.usage import LLMUsage, finalize_reservation
+
+    reservation_id = await PlanLimitEnforcer.reserve_tokens(
+        db, org_id, tokens_requested=100, user_id=current_user.user_id, graph_name="chat", prompt=last_user_message
+    )
     await db.commit()
 
     # -------------------------------------------------------------------------
@@ -97,6 +101,9 @@ async def chat_with_agent(
     # -------------------------------------------------------------------------
     is_safe, sanitized_query, rejection = guardrails.validate_input_query(last_user_message)
     if not is_safe:
+        await finalize_reservation(
+            org_id, reservation_id, LLMUsage(), prompt=last_user_message, response=rejection, status="blocked", session_id=session_id
+        )
         return {
             "branch": "guardrail_blocked",
             "response": f"⚠️ {rejection}",
@@ -112,17 +119,23 @@ async def chat_with_agent(
             chat_history += [{"role": "user", "content": run.prompt}, {"role": "assistant", "content": run.response}]
 
     if not llm_configured():
+        await finalize_reservation(
+            org_id, reservation_id, LLMUsage(), prompt=sanitized_query, status="failed", session_id=session_id
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="AI Service Unavailable: No valid LLM or embedding provider credentials configured on server."
         )
 
-    # Release DB connection before calling the LLM and before record_agent_run() opens its own session.
+    # Release DB connection before calling the LLM and before finalize_reservation() opens its own session.
     await db.commit()
 
     # -------------------------------------------------------------------------
     # LAYER 2 - 6: Dispatch across 4-Way Router & Hybrid RAG Engine
     # -------------------------------------------------------------------------
+    clean_response: str | None = None
+    run_status = "failed"
+    latency_ms = 0
     try:
         with track_llm_usage() as usage:
             runtime_res: AgentRuntimeResponse = await agent_runtime.dispatch(
@@ -134,16 +147,22 @@ async def chat_with_agent(
                 user_role=current_user.role,
                 readable_departments=current_user.readable_departments,
             )
+            clean_response = guardrails.sanitize_output(runtime_res.response_text)
+            latency_ms = int(runtime_res.latency_ms)
+            run_status = "completed"
     except AgentUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-
-    # Sanitize outgoing response text to guarantee no PII, credit cards, or secrets leak
-    clean_response = guardrails.sanitize_output(runtime_res.response_text)
-
-    await record_agent_run(
-        org_id, current_user.user_id, "chat", sanitized_query, clean_response, usage, int(runtime_res.latency_ms),
-        session_id=session_id,
-    )
+    finally:
+        await finalize_reservation(
+            org_id,
+            reservation_id,
+            usage,
+            prompt=sanitized_query,
+            response=clean_response,
+            latency_ms=latency_ms,
+            status=run_status,
+            session_id=session_id,
+        )
 
     return {
         "branch": runtime_res.branch,

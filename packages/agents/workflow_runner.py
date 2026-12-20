@@ -15,7 +15,6 @@ from sqlalchemy import select, update
 
 from packages.agents.base import AgentUnavailableError, BaseAgent
 from packages.billing.plan_limits import PlanLimitEnforcer, PlanLimitExceededError
-from packages.billing.usage import record_agent_run
 from packages.database.core import AsyncSessionLocal
 from packages.database.models import Workflow, WorkflowExecution, WorkflowStatus
 from packages.database.models.base import utc_now
@@ -182,16 +181,37 @@ async def run_workflow(
 async def _run_agent_step(
     workflow: Workflow, step: Dict[str, Any], tools: AgentToolLayer, session: Any, inputs: Dict[str, Any]
 ) -> Dict[str, Any]:
-    await PlanLimitEnforcer.check_token_budget(session, tools.organization_id)
-    # Release any row lock/transaction before calling the LLM or record_agent_run()
+    from packages.billing.usage import LLMUsage, finalize_reservation
+
+    reservation_id = await PlanLimitEnforcer.reserve_tokens(
+        session,
+        tools.organization_id,
+        tokens_requested=100,
+        user_id=tools.user_id,
+        graph_name=f"workflow:{workflow.slug}",
+        prompt=step["prompt"],
+    )
+    # Release any row lock/transaction before calling the LLM
     await session.commit()
     started = time.perf_counter()
     agent = BaseAgent(name=workflow.name, role=f"{workflow.category or 'general'} workflows")
-    result = await agent.execute_task(step["prompt"], tools, context=inputs or None)
-    if result["usage"]:
-        await record_agent_run(
-            tools.organization_id, tools.user_id, f"workflow:{workflow.slug}", step["prompt"], result["output"],
-            result["usage"], int((time.perf_counter() - started) * 1000), status=result["status"],
+    usage = LLMUsage()
+    output = None
+    run_status = "failed"
+    try:
+        result = await agent.execute_task(step["prompt"], tools, context=inputs or None)
+        usage = result["usage"] or usage
+        output = result["output"]
+        run_status = result["status"]
+    finally:
+        await finalize_reservation(
+            tools.organization_id,
+            reservation_id,
+            usage,
+            prompt=step["prompt"],
+            response=output,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            status=run_status,
         )
     if result["status"] == "blocked":
         raise ErpValidationError(result["output"])

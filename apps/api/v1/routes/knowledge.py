@@ -22,7 +22,7 @@ from packages.rag.access import EVERYTHING, GLOBAL, normalize_department
 from packages.rag.document_parser import IMAGE_EXTENSIONS
 from packages.config.settings import settings
 from packages.billing.plan_limits import PlanLimitEnforcer
-from packages.billing.usage import LLMUsage, record_agent_run, track_llm_usage
+from packages.billing.usage import LLMUsage, track_llm_usage
 from packages.database.models.knowledge import KnowledgeBaseType
 from packages.rag.pipeline import RAGResponse
 from packages.rag.tenant_index import tenant_index
@@ -308,20 +308,35 @@ async def _answer(
     db: TenantDB, user: CurrentUser, question: str, scope: Optional[str], top_k: int, usage: LLMUsage
 ) -> RAGResponse:
     """Answer from this tenant's documents, within the plan's token budget."""
-    await PlanLimitEnforcer.check_token_budget(db, user.org_id)
+    from packages.billing.usage import finalize_reservation
+
+    reservation_id = await PlanLimitEnforcer.reserve_tokens(
+        db, user.org_id, tokens_requested=100, user_id=user.user_id, graph_name="knowledge", prompt=question
+    )
     engine = await tenant_index.engine_for(db, user.org_id)
     # Release the open DB transaction/connection before waiting on the AI model.
     await db.commit()
     started = time.perf_counter()
-    response = await run_in_threadpool(
-        engine.answer_question, question=question, department_scope=scope, top_k=top_k, tenant_id=str(user.org_id),
-        allowed_departments=user.readable_departments,
-    )
-    await record_agent_run(
-        user.org_id, user.user_id, "knowledge", question, response.answer, usage,
-        int((time.perf_counter() - started) * 1000),
-    )
-    return response
+    answer_text: Optional[str] = None
+    run_status = "failed"
+    try:
+        response = await run_in_threadpool(
+            engine.answer_question, question=question, department_scope=scope, top_k=top_k, tenant_id=str(user.org_id),
+            allowed_departments=user.readable_departments,
+        )
+        answer_text = response.answer
+        run_status = "completed"
+        return response
+    finally:
+        await finalize_reservation(
+            user.org_id,
+            reservation_id,
+            usage,
+            prompt=question,
+            response=answer_text,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            status=run_status,
+        )
 
 
 @router.get("/search")

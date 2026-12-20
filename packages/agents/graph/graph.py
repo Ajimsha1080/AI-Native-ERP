@@ -22,7 +22,7 @@ from packages.agents.graph.agents.specialists import SupervisorAgent, Specialist
 from packages.database.core import AsyncSessionLocal
 from packages.database.tenant_context import set_tenant_context
 from packages.billing.plan_limits import PlanLimitEnforcer
-from packages.billing.usage import record_agent_run, track_llm_usage
+from packages.billing.usage import finalize_reservation, track_llm_usage
 
 
 async def check_token_budget(organization_id: UUID) -> None:
@@ -31,6 +31,24 @@ async def check_token_budget(organization_id: UUID) -> None:
         await set_tenant_context(session, organization_id)
         await PlanLimitEnforcer.check_token_budget(session, organization_id)
         await session.commit()
+
+
+async def reserve_token_budget(
+    organization_id: UUID,
+    tokens_requested: int = 100,
+    user_id: Optional[UUID] = None,
+    graph_name: str = "erp_assistant",
+    prompt: str = "[token reservation]",
+) -> UUID:
+    """Atomically reserve estimated tokens in a short locked transaction and release the lock immediately."""
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        reservation_id = await PlanLimitEnforcer.reserve_tokens(
+            session, organization_id, tokens_requested=tokens_requested, user_id=user_id,
+            graph_name=graph_name, prompt=prompt,
+        )
+        await session.commit()
+        return reservation_id
 
 
 def build_erp_graph():
@@ -77,23 +95,24 @@ erp_graph = build_erp_graph()
 async def _run_with_model(
     organization_id: UUID, user_id: UUID, user_role: str, prompt: str, session_id: Optional[str],
     readable_departments: Optional[Collection[str]], agent: Optional[Any], start_time: float,
+    reservation_id: UUID,
 ) -> Dict[str, Any]:
     name = agent.name if agent else "ERP Assistant"
+    output: Optional[str] = None
+    run_status = "failed"
     with track_llm_usage() as usage:
         try:
             result = await run_assistant(
                 prompt, organization_id, user_id, user_role, readable_departments=readable_departments, agent=agent
             )
-        except Exception:
-            await record_agent_run(
-                organization_id, user_id, "erp_assistant", prompt, None, usage,
-                int((time.time() - start_time) * 1000), status="failed", session_id=session_id,
+            output = result["output"]
+            run_status = "completed"
+        finally:
+            duration_ms = int((time.time() - start_time) * 1000)
+            await finalize_reservation(
+                organization_id, reservation_id, usage, prompt=prompt, response=output,
+                latency_ms=duration_ms, status=run_status, session_id=session_id,
             )
-            raise
-    duration_ms = int((time.time() - start_time) * 1000)
-    await record_agent_run(
-        organization_id, user_id, "erp_assistant", prompt, result["output"], usage, duration_ms, session_id=session_id
-    )
     return {
         "response": result["output"],
         "tokens_used": usage.total_tokens,
@@ -112,6 +131,7 @@ async def run_erp_agent(
     session_id: Optional[str] = None,
     readable_departments: Optional[Collection[str]] = None,
     agent: Optional[Any] = None,
+    reservation_id: Optional[UUID] = None,
 ) -> Dict[str, Any]:
     """
     Answer a request with a model that uses the ERP tools, within the token budget.
@@ -119,11 +139,15 @@ async def run_erp_agent(
     `agent` is the configured Agent to run; without it the general assistant answers. On a
     server without a model key the keyword graph below gives fixed replies.
     """
-    await check_token_budget(organization_id)
+    if reservation_id is None:
+        reservation_id = await reserve_token_budget(
+            organization_id, user_id=user_id, graph_name="erp_assistant", prompt=prompt
+        )
     start_time = time.time()
     if llm_configured():
         return await _run_with_model(
-            organization_id, user_id, user_role, prompt, session_id, readable_departments, agent, start_time
+            organization_id, user_id, user_role, prompt, session_id, readable_departments, agent, start_time,
+            reservation_id=reservation_id,
         )
 
     initial_state: ERPAgentState = {
@@ -146,21 +170,19 @@ async def run_erp_agent(
         graph_name="erp_multi_agent",
     )
 
+    final_message: Optional[str] = None
+    run_status = "failed"
     with track_llm_usage() as usage:
         try:
             result = await erp_graph.ainvoke(initial_state, config=graph_config)
-        except Exception:
-            await record_agent_run(
-                organization_id, user_id, "erp_multi_agent", prompt, None, usage,
-                int((time.time() - start_time) * 1000), status="failed",
+            final_message = result["messages"][-1].content if result["messages"] else "No response generated."
+            run_status = "completed"
+        finally:
+            duration_ms = int((time.time() - start_time) * 1000)
+            await finalize_reservation(
+                organization_id, reservation_id, usage, prompt=prompt, response=final_message,
+                latency_ms=duration_ms, status=run_status, session_id=session_id,
             )
-            raise
-    duration_ms = int((time.time() - start_time) * 1000)
-
-    final_message = result["messages"][-1].content if result["messages"] else "No response generated."
-    await record_agent_run(
-        organization_id, user_id, "erp_multi_agent", prompt, final_message, usage, duration_ms
-    )
 
     return {
         "response": final_message,
