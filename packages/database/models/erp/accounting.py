@@ -18,7 +18,7 @@ Account types follow standard chart of accounts conventions:
 
 from enum import Enum as PyEnum
 from sqlalchemy import (
-    Column, String, Text, Numeric, Date, ForeignKey,
+    Column, String, Text, Numeric, Date, Integer, ForeignKey,
     CheckConstraint, Index, UniqueConstraint, Enum as SAEnum, Boolean,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -179,4 +179,94 @@ class JournalLine(Base):
         ),
         Index("ix_journal_line_entry", "entry_id"),
         Index("ix_journal_line_account", "account_id"),
+    )
+
+
+class BankStatementLineRecord(Base):
+    """Imported bank statement line for CSV reconciliation (Item 27)."""
+    __tablename__ = "bank_statement_lines"
+
+    organization_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    statement_date = Column(Date, nullable=False)
+    description = Column(Text, nullable=False, default="")
+    amount = Column(Numeric(15, 2), nullable=False)
+    currency = Column(String(3), nullable=False, default="USD")
+    reference = Column(String(255), nullable=True)
+    matched_payment_id = Column(PG_UUID(as_uuid=True), ForeignKey("payments.id", ondelete="SET NULL"), nullable=True)
+    match_type = Column(String(20), nullable=True)  # "auto" | "manual"
+
+    __table_args__ = (
+        Index("ix_bank_stmt_line_org_date", "organization_id", "statement_date"),
+    )
+
+
+class FXRate(Base):
+    """Stored daily exchange rate for a tenant (Item 28)."""
+    __tablename__ = "fx_rates"
+
+    organization_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    rate_date = Column(Date, nullable=False)
+    from_currency = Column(String(3), nullable=False)
+    to_currency = Column(String(3), nullable=False)
+    rate = Column(Numeric(18, 6), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("rate > 0", name="chk_fx_rate_positive"),
+        UniqueConstraint("organization_id", "rate_date", "from_currency", "to_currency", name="uix_fx_rate_org_date_pair"),
+        Index("ix_fx_rate_org_date", "organization_id", "rate_date"),
+    )
+
+
+class Budget(Base):
+    """Period budget line per account and currency (Item 29)."""
+    __tablename__ = "budgets"
+
+    organization_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    account_code = Column(String(20), nullable=False)
+    period = Column(String(20), nullable=False)  # e.g. "2026-Q1" or "2026-01"
+    currency = Column(String(3), nullable=False, default="USD")
+    amount = Column(Numeric(15, 2), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("amount >= 0", name="chk_budget_amount_non_negative"),
+        UniqueConstraint("organization_id", "account_code", "period", "currency", name="uix_budget_org_acct_period_curr"),
+    )
+
+
+class FixedAssetRecord(Base):
+    """Fixed asset tracked for straight-line depreciation (Item 29)."""
+    __tablename__ = "fixed_assets"
+
+    organization_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name = Column(String(255), nullable=False)
+    purchase_date = Column(Date, nullable=False)
+    cost = Column(Numeric(15, 2), nullable=False)
+    salvage_value = Column(Numeric(15, 2), nullable=False, default=0)
+    useful_life_months = Column(Integer, nullable=False)
+    currency = Column(String(3), nullable=False, default="USD")
+
+    __table_args__ = (
+        CheckConstraint("cost >= 0", name="chk_fa_cost_non_negative"),
+        CheckConstraint("salvage_value >= 0 AND salvage_value <= cost", name="chk_fa_salvage_bounds"),
+        CheckConstraint("useful_life_months > 0", name="chk_fa_life_positive"),
     )

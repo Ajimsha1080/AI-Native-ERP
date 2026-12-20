@@ -13,7 +13,8 @@ from packages.database.models.erp.purchasing import (
     POStatus, VendorBillStatus
 )
 from packages.database.models.erp.accounting import (
-    Account, JournalEntry, JournalLine, AccountType, EntryStatus
+    Account, JournalEntry, JournalLine, AccountType, EntryStatus,
+    BankStatementLineRecord, FXRate, Budget, FixedAssetRecord,
 )
 from packages.database.models.erp.hr import (
     Department, Employee, AttendanceRecord, LeaveRequest,
@@ -30,6 +31,7 @@ __all__ = [
     "Vendor", "PurchaseOrder", "PurchaseOrderLine", "GoodsReceipt",
     "GoodsReceiptLine", "POStatus",
     "Account", "JournalEntry", "JournalLine", "AccountType", "EntryStatus",
+    "BankStatementLineRecord", "FXRate", "Budget", "FixedAssetRecord",
     "Department", "Employee", "AttendanceRecord", "LeaveRequest",
     "LeaveStatus", "LeaveType",
     "AgentRun", "ToolExecution", "PendingApproval", "ApprovalStatus",
