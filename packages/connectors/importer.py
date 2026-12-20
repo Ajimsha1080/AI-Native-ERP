@@ -96,6 +96,7 @@ async def import_connector_entities(
     imported = 0
     updated = 0
     skipped_duplicates = 0
+    seen_in_batch: set[str] = set()
     errors: List[Dict[str, Any]] = []
     pages_fetched = 0
     cursor_ts = datetime.now(timezone.utc)
@@ -122,6 +123,9 @@ async def import_connector_entities(
                         mapped = map_shopify_product(raw) if provider == "shopify" else map_quickbooks_item(raw)
                         if not mapped["name"]:
                             raise ErpValidationError("Product name is required.")
+                        if mapped["sku"] in seen_in_batch:
+                            skipped_duplicates += 1
+                            continue
                         existing = (
                             await session.execute(
                                 select(Product).where(
@@ -142,13 +146,19 @@ async def import_connector_entities(
                                 updated += 1
                             else:
                                 skipped_duplicates += 1
+                            seen_in_batch.add(mapped["sku"])
                             continue
                         await inv_repo.create_product(organization_id=organization_id, **mapped)
+                        seen_in_batch.add(mapped["sku"])
                         imported += 1
                     elif entity in ("customers", "customer"):
                         mapped = map_shopify_customer(raw) if provider == "shopify" else map_quickbooks_customer(raw)
                         if not mapped["name"]:
                             raise ErpValidationError("Customer name is required.")
+                        batch_key = mapped["email"] or mapped["name"]
+                        if batch_key in seen_in_batch:
+                            skipped_duplicates += 1
+                            continue
                         dup_q = select(Customer).where(
                             Customer.organization_id == organization_id,
                             Customer.is_deleted == False,  # noqa: E712
@@ -169,8 +179,10 @@ async def import_connector_entities(
                                 updated += 1
                             else:
                                 skipped_duplicates += 1
+                            seen_in_batch.add(batch_key)
                             continue
                         await sales_repo.create_customer(organization_id=organization_id, **mapped)
+                        seen_in_batch.add(batch_key)
                         imported += 1
                     else:
                         raise ErpValidationError(f"Unsupported entity type: {entity_type}")
