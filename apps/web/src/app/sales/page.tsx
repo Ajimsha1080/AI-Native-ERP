@@ -85,14 +85,14 @@ export default function SalesPage() {
     if (form.kind === "refund") {
       return (async () => {
         setPendingNotice(null);
-        const res = await apiClient.post<{ action_id?: string; detail?: string }>("/api/v1/sales/refunds", {
+        const res = (await apiClient.post("/api/v1/sales/refunds", {
           credit_note_id: form.creditNote.id,
           amount: values.amount,
           refund_date: values.refund_date,
           method: values.method,
           reference: values.reference || undefined,
           notes: values.notes || undefined,
-        });
+        })) as { action_id?: string; detail?: string } | null;
         setForm(null);
         if (res && res.action_id) {
           setPendingNotice(`Waiting for second-person approval: ${res.detail || `Approval #${res.action_id}`}`);
@@ -138,7 +138,7 @@ export default function SalesPage() {
         <Button primary onClick={() => { setLines([newLine()]); setForm({ kind: "order" }); }}>New order</Button>
       </>
     )}>
-      <Notice notice={pendingNotice ? { kind: "ok", text: pendingNotice } : notice} />
+      <Notice notice={pendingNotice ? { ok: true, text: pendingNotice } : notice} />
       <Panel title="Receivables Aging">
         <Loaded state={arAging}>
           {(aging) => {
