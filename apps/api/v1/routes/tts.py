@@ -51,8 +51,26 @@ async def speak_post(
         )
 
     estimated_tokens = max(1, len(clean_text) // 4)
-    await PlanLimitEnforcer.check_token_budget(db, current_user.org_id, tokens_requested=estimated_tokens)
-    await db.commit()
+    reservation_id = await PlanLimitEnforcer.reserve_tokens(
+        db,
+        current_user.org_id,
+        tokens_requested=estimated_tokens,
+        user_id=current_user.user_id,
+        graph_name="tts",
+        prompt=clean_text[:200],
+    )
+    from packages.billing.usage import LLMUsage, finalize_reservation
+
+    usage = LLMUsage()
+    usage.add(estimated_tokens, 0, 0.0)
+    await finalize_reservation(
+        current_user.org_id,
+        reservation_id,
+        usage,
+        prompt=clean_text[:200],
+        response=f"[tts:{req.voice or tts_service.default_voice}]",
+        status="completed",
+    )
 
     return StreamingResponse(
         tts_service.stream_speech(text=clean_text, voice=req.voice, rate=req.rate or "+0%", pitch=req.pitch or "+0Hz"),

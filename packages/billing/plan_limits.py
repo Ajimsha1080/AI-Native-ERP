@@ -155,6 +155,50 @@ class PlanLimitEnforcer:
             )
 
     @classmethod
+    async def reserve_tokens(
+        cls,
+        session: AsyncSession,
+        organization_id: UUID,
+        tokens_requested: int,
+        user_id: UUID | None = None,
+        graph_name: str = "reservation",
+        prompt: str = "[token reservation]",
+    ) -> UUID:
+        """Atomically reserve estimated tokens inside a short locked transaction and commit."""
+        from packages.database.models.erp.agent_runs import AgentRun
+
+        await session.execute(
+            select(Organization.id).where(Organization.id == organization_id).with_for_update()
+        )
+        details = await cls.get_org_plan_details(session, organization_id)
+        if details["is_gated"]:
+            raise PlanLimitExceededError(
+                "Subscription payment is past due beyond the 7-day grace period. "
+                "AI Agent operations are suspended until payment succeeds."
+            )
+        daily_budget = details["limits"]["token_budget_daily"]
+        used = await tokens_used_today(session, organization_id)
+        if used + tokens_requested > daily_budget:
+            raise PlanLimitExceededError(
+                f"Daily AI quota reached: {used:,} of {daily_budget:,} tokens used on the "
+                f"'{details['plan']}' plan. It resets at midnight UTC."
+            )
+        run = AgentRun(
+            organization_id=organization_id,
+            user_id=user_id,
+            graph_name=graph_name,
+            prompt=prompt,
+            status="reserved",
+            token_input=tokens_requested,
+            token_output=0,
+            cost_usd=0.0,
+            latency_ms=0,
+        )
+        session.add(run)
+        await session.commit()
+        return run.id
+
+    @classmethod
     async def check_feature_access(cls, session: AsyncSession, organization_id: UUID, feature: str) -> None:
         """Verifies feature access according to tier and grace period."""
         details = await cls.get_org_plan_details(session, organization_id)

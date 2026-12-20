@@ -85,15 +85,61 @@ def add_llm_response(response: Any) -> None:
     usage.add(input_tokens, output_tokens, cost)
 
 
+RESERVATION_TTL_MINUTES = 10
+
+
 async def tokens_used_today(session: AsyncSession, organization_id: UUID) -> int:
-    """Tokens consumed by the organization since midnight UTC."""
-    midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    """Tokens consumed or actively reserved by the organization since midnight UTC.
+
+    Abandoned reservations older than `RESERVATION_TTL_MINUTES` are excluded.
+    """
+    from datetime import timedelta
+    from sqlalchemy import and_, or_
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    midnight = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
+    res_cutoff = now_naive - timedelta(minutes=RESERVATION_TTL_MINUTES)
     result = await session.execute(
         select(func.coalesce(func.sum(AgentRun.token_input + AgentRun.token_output), 0)).where(
-            AgentRun.organization_id == organization_id, AgentRun.created_at >= midnight
+            AgentRun.organization_id == organization_id,
+            AgentRun.created_at >= midnight,
+            or_(
+                AgentRun.status != "reserved",
+                AgentRun.created_at >= res_cutoff,
+            ),
+            and_(AgentRun.status != "expired"),
         )
     )
     return int(result.scalar() or 0)
+
+
+async def finalize_reservation(
+    organization_id: UUID,
+    reservation_id: UUID,
+    usage: LLMUsage,
+    prompt: Optional[str] = None,
+    response: Optional[str] = None,
+    latency_ms: int = 0,
+    status: str = "completed",
+) -> None:
+    """Replace a reserved token estimate with the actual LLM usage."""
+    from packages.database.core import AsyncSessionLocal
+    from packages.database.tenant_context import set_tenant_context
+
+    async with AsyncSessionLocal() as session:
+        await set_tenant_context(session, organization_id)
+        run = await session.get(AgentRun, reservation_id)
+        if run is not None and run.organization_id == organization_id:
+            run.token_input = usage.input_tokens
+            run.token_output = usage.output_tokens
+            run.cost_usd = usage.cost_usd
+            run.latency_ms = latency_ms
+            run.status = status
+            if prompt is not None:
+                run.prompt = prompt
+            if response is not None:
+                run.response = response
+            await session.commit()
 
 
 async def record_agent_run(
