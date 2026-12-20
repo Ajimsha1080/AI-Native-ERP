@@ -148,7 +148,10 @@ async def import_connector_entities_task(
         if config is None or provider is None:
             return {"status": "failed", "connector_id": connector_id, "error": "Missing credentials or provider"}
 
-        since = connector.last_sync_at
+        from datetime import datetime as _dt
+
+        meta = dict(connector.meta_data or {})
+        import_cursors = dict(meta.get("last_import_at") or {})
         credentials = dict(config.connection_details or {})
         connector.current_sync_status = SyncStatus.SYNCING
         sync_log = ConnectorSyncLog(
@@ -165,9 +168,12 @@ async def import_connector_entities_task(
         total_updated = 0
         total_skipped = 0
         all_errors: list[Dict[str, Any]] = []
+        any_has_more = False
         fatal_error: str | None = None
         try:
             for entity in targets:
+                raw_cursor = import_cursors.get(entity)
+                since = _dt.fromisoformat(raw_cursor) if raw_cursor else None
                 res = await import_connector_entities(
                     session=session,
                     organization_id=org_uuid,
@@ -179,8 +185,14 @@ async def import_connector_entities_task(
                 total_imported += int(res.get("imported", 0))
                 total_updated += int(res.get("updated", 0))
                 total_skipped += int(res.get("skipped_duplicates", 0))
-                for err in res.get("errors") or []:
+                entity_errors = res.get("errors") or []
+                for err in entity_errors:
                     all_errors.append({"entity": entity, **err})
+                if res.get("has_more"):
+                    any_has_more = True
+                elif not entity_errors:
+                    # Advance this entity's cursor ONLY when no pages remain and no rows failed.
+                    import_cursors[entity] = started_at.isoformat()
         except Exception as exc:
             logger.warning("Import for connector %s failed: %s", connector_id, type(exc).__name__)
             fatal_error = _error_text(exc)
@@ -205,10 +217,13 @@ async def import_connector_entities_task(
             connector.status = ConnectorStatus.ERROR
             connector.sync_error_count = (connector.sync_error_count or 0) + 1
         else:
-            sync_log.status = SyncStatus.PARTIAL if all_errors else SyncStatus.COMPLETED
+            sync_log.status = SyncStatus.PARTIAL if (all_errors or any_has_more) else SyncStatus.COMPLETED
             connector.current_sync_status = sync_log.status
             connector.last_sync_error = None
-            connector.last_sync_at = started_at  # advance cursor ONLY after success to the sync start time
+            meta["last_import_at"] = import_cursors
+            connector.meta_data = meta
+            if not any_has_more and not all_errors:
+                connector.last_sync_at = started_at
             connector.status = ConnectorStatus.CONNECTED
             connector.sync_error_count = 0
         await session.commit()

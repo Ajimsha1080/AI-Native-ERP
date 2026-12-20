@@ -123,7 +123,7 @@ async def test_import_task_advances_cursor_only_on_success_and_logs_errors():
         conn = await session.get(Connector, conn_id)
         assert conn.last_sync_at == old_cursor.replace(tzinfo=None)
 
-    # 2. Partial success with a row error MUST log the row error and advance last_sync_at
+    # 2. Partial success with a row error MUST log the row error and NOT advance last_sync_at (so failed rows are retried)
     good_adapter = MagicMock()
     good_adapter.credentials = {"shop_domain": "test.myshopify.com", "access_token": "tok"}
     good_adapter.last_next_page_info = None
@@ -143,7 +143,7 @@ async def test_import_task_advances_cursor_only_on_success_and_logs_errors():
     async with AsyncSessionLocal() as session:
         await set_tenant_context(session, org_id)
         conn = await session.get(Connector, conn_id)
-        assert conn.last_sync_at > old_cursor.replace(tzinfo=None)
+        assert conn.last_sync_at == old_cursor.replace(tzinfo=None)
         logs = (await session.execute(select(ConnectorSyncLog).where(ConnectorSyncLog.connector_id == conn_id))).scalars().all()
         assert len(logs) == 2
 
