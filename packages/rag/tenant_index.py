@@ -108,11 +108,11 @@ class TenantIndex:
                         }
                         for chunk_id, content, embedding, index, meta, title in delta_rows
                     ]
-                    engine = cached[1]
-                    await asyncio.to_thread(self._append, engine, new_chunks)
-                    self._engines[organization_id] = (version, engine)
+                    old_engine = cached[1]
+                    new_engine = await asyncio.to_thread(self._append, old_engine, new_chunks)
+                    self._engines[organization_id] = (version, new_engine)
                     self._engines.move_to_end(organization_id)
-                    return engine
+                    return new_engine
 
             if version[0] > MAX_CHUNKS_PER_TENANT:
                 logger.warning(
@@ -173,19 +173,22 @@ class TenantIndex:
         return engine
 
     @staticmethod
-    def _append(engine: AdvancedRAGEngine, new_chunks: List[Dict[str, Any]]) -> None:
-        if not new_chunks:
-            return
-        with_emb = [c for c in new_chunks if len(c.get("embedding", [])) > 0]
-        if with_emb and hasattr(engine, "vector_store") and engine.vector_store is not None:
-            if hasattr(engine.vector_store, "upsert_chunks"):
-                engine.vector_store.upsert_chunks(with_emb)
-        existing = list(getattr(engine, "_corpus_chunks", []) or [])
-        for c in new_chunks:
+    def _append(old_engine: AdvancedRAGEngine, new_chunks: List[Dict[str, Any]]) -> AdvancedRAGEngine:
+        """Build a new engine snapshot reusing stored vectors (0 embedding calls, never mutates old_engine)."""
+        existing_vectors = dict(old_engine.vector_store._vectors)
+        reused: List[Dict[str, Any]] = []
+        for c in list(getattr(old_engine, "_corpus_chunks", []) or []):
+            rec = dict(c)
+            vec = existing_vectors.get(rec["id"])
+            rec["embedding"] = vec if vec is not None else np.zeros(old_engine.vector_store.dimension, dtype=np.float32)
+            reused.append(rec)
+        merged = reused + [dict(c) for c in new_chunks]
+        new_engine = AdvancedRAGEngine(vector_store_instance=PGVectorStore(), graph_rag_instance=GraphRAGEngine())
+        new_engine.sync_corpus_for_sparse(merged)
+        for c in merged:
             c.pop("embedding", None)
-        merged = existing + new_chunks
-        engine.sync_corpus_for_sparse(merged)
-        engine._corpus_chunks = merged
+        new_engine._corpus_chunks = merged
+        return new_engine
 
 
 tenant_index = TenantIndex()
