@@ -46,12 +46,21 @@ async def new_member(role="owner", org_id=None):
 
 async def test_child_tables_hide_rows_of_other_tenants(client):
     """knowledge_chunks has no tenant column and used to be readable by every tenant."""
+    from apps.worker.tasks.knowledge import process_document_task
+    from packages.config.settings import settings
+
     org_a, _, headers = await new_member()
     org_b, _, _ = await new_member()
-    response = await client.post(
-        "/api/v1/knowledge/upload", headers=headers, files={"file": ("a.txt", b"The vault code is tangerine.", "text/plain")}
-    )
-    assert response.status_code == 200, response.text
+    with patch("apps.worker.tasks.knowledge.process_document_task.delay") as mock_delay:
+        response = await client.post(
+            "/api/v1/knowledge/upload", headers=headers, files={"file": ("a.txt", b"The vault code is tangerine.", "text/plain")}
+        )
+    # Upload is now async via Celery (returns 202 pending)
+    assert response.status_code == 202, response.text
+    kwargs = mock_delay.call_args.kwargs
+    with patch("apps.worker.tasks.knowledge.embedding_service.embed_documents", return_value=[[0.1] * settings.embedding_dimension]):
+        res = await process_document_task.run(**kwargs)
+    assert res["status"] == "indexed"
     for org_id, expected in ((org_a, True), (org_b, False)):
         async with AsyncSessionLocal() as session:
             await set_tenant_context(session, org_id)
@@ -77,20 +86,30 @@ async def test_token_role_is_not_trusted(client):
 
 
 async def test_uploaded_documents_survive_a_restart_and_can_be_deleted(client):
+    from apps.worker.tasks.knowledge import process_document_task
+    from packages.config.settings import settings
+
     org_id, _, headers = await new_member()
     content = b"Refunds above 500 dollars need approval from the finance director."
-    uploaded = await client.post("/api/v1/knowledge/upload", headers=headers, files={"file": ("refunds.txt", content)})
-    assert uploaded.status_code == 200, uploaded.text
-    # The same title twice must not collide
-    again = await client.post("/api/v1/knowledge/upload", headers=headers, files={"file": ("refunds.txt", content)})
-    assert again.status_code == 200, again.text
+    with patch("apps.worker.tasks.knowledge.process_document_task.delay") as mock_delay:
+        uploaded = await client.post("/api/v1/knowledge/upload", headers=headers, files={"file": ("refunds.txt", content)})
+        assert uploaded.status_code == 202, uploaded.text
+        # The same title twice must not collide
+        again = await client.post("/api/v1/knowledge/upload", headers=headers, files={"file": ("refunds.txt", content)})
+        assert again.status_code == 202, again.text
+    fake_emb = [[0.1] * settings.embedding_dimension]
+    with patch("apps.worker.tasks.knowledge.embedding_service.embed_documents", return_value=fake_emb):
+        for call in mock_delay.call_args_list:
+            res = await process_document_task.run(**call.kwargs)
+            assert res["status"] == "indexed"
 
     async def found() -> int:
         # A new index has nothing in memory, like a restarted or second server process
         async with AsyncSessionLocal() as session:
             await set_tenant_context(session, org_id)
             engine = await TenantIndex().engine_for(session, org_id)
-        dense, sparse = engine.hybrid_retrieve(["refunds approval finance director"], tenant_id=str(org_id))
+        with patch.object(engine.vector_store.embedder, "embed_documents", return_value=fake_emb):
+            dense, sparse = engine.hybrid_retrieve(["refunds approval finance director"], tenant_id=str(org_id))
         assert len(dense) == len(sparse)
         return len(dense)
 
@@ -103,10 +122,11 @@ async def test_uploaded_documents_survive_a_restart_and_can_be_deleted(client):
 
 async def test_simultaneous_first_uploads_share_one_knowledge_base(client):
     _, _, headers = await new_member()
-    responses = await asyncio.gather(
-        *(client.post("/api/v1/knowledge/upload", headers=headers, files={"file": (f"{i}.txt", b"text")}) for i in range(4))
-    )
-    assert [r.status_code for r in responses] == [200] * 4
+    with patch("apps.worker.tasks.knowledge.process_document_task.delay"):
+        responses = await asyncio.gather(
+            *(client.post("/api/v1/knowledge/upload", headers=headers, files={"file": (f"{i}.txt", b"text")}) for i in range(4))
+        )
+    assert [r.status_code for r in responses] == [202] * 4
 
 
 async def test_upload_limits(client):

@@ -127,6 +127,16 @@ async def upload_document(
         raise HTTPException(
             status_code=415, detail="Unsupported file type. Upload a PDF, Word (.docx), Excel (.xlsx), image or text file."
         )
+    if extension not in IMAGE_EXTENSIONS | OFFICE_EXTENSIONS | {".pdf"} and not file_bytes.strip():
+        raise HTTPException(status_code=422, detail="The uploaded file contains no readable text.")
+    if extension in OFFICE_EXTENSIONS:
+        import io
+        import zipfile
+        try:
+            with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+                zf.namelist()
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(status_code=415, detail="Invalid or corrupted Office document.") from exc
 
     await PlanLimitEnforcer.check_token_budget(db, current_user.org_id)
 

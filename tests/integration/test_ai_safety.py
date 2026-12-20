@@ -85,8 +85,15 @@ async def test_members_only_see_documents_of_their_department(client):
     _, hr = await member(org_id, "manager", "HR")
     _, sales = await member(org_id, "manager", "sales")
     _, viewer = await member(org_id, "viewer")
+    from apps.worker.tasks.knowledge import process_document_task
+    from packages.config.settings import settings
+
     upload = {"headers": owner, "files": {"file": ("salaries.txt", SALARIES.encode())}, "data": {"access_level": "hr"}}
-    assert (await client.post(f"{API}/knowledge/upload", **upload)).status_code == 200
+    with patch("apps.worker.tasks.knowledge.process_document_task.delay") as mock_delay:
+        assert (await client.post(f"{API}/knowledge/upload", **upload)).status_code == 202
+    with patch("apps.worker.tasks.knowledge.embedding_service.embed_documents", return_value=[[0.1] * settings.embedding_dimension]):
+        res = await process_document_task.run(**mock_delay.call_args.kwargs)
+    assert res["status"] == "indexed"
 
     for headers, allowed in ((owner, True), (hr, True), (sales, False), (viewer, False)):
         documents = (await client.get(f"{API}/knowledge/documents", headers=headers)).json()
@@ -374,11 +381,16 @@ def test_office_files_are_read():
 
 async def test_unreadable_scan_is_refused(client):
     from PIL import Image
+    from apps.worker.tasks.knowledge import process_document_task
 
     _, headers = await member(uuid4(), "owner")
     buffer = io.BytesIO()
     Image.new("RGB", (200, 200), "white").save(buffer, "PNG")
     for name, content in (("blank.png", buffer.getvalue()), ("bad.png", b"not an image")):
-        response = await client.post(f"{API}/knowledge/upload", headers=headers, files={"file": (name, content)})
-        assert response.status_code == 422, response.text
-    assert (await client.get(f"{API}/knowledge/documents", headers=headers)).json() == []
+        with patch("apps.worker.tasks.knowledge.process_document_task.delay") as mock_delay:
+            response = await client.post(f"{API}/knowledge/upload", headers=headers, files={"file": (name, content)})
+        assert response.status_code == 202, response.text
+        res = await process_document_task.run(**mock_delay.call_args.kwargs)
+        assert res["status"] == "failed"
+    docs = (await client.get(f"{API}/knowledge/documents", headers=headers)).json()
+    assert all(not d["is_indexed"] and d["status"] == "failed" for d in docs)

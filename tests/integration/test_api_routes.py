@@ -215,7 +215,15 @@ async def test_dashboards_with_data(client):
     """The knowledge dashboard crashed as soon as the first document existed."""
     org_id, headers = await login()
     await make_product(client, headers)
-    await client.post(f"{API}/knowledge/upload", headers=headers, files={"file": ("sop.txt", b"Check the stock weekly.")})
+    from unittest.mock import patch
+    from apps.worker.tasks.knowledge import process_document_task
+    from packages.config.settings import settings
+
+    with patch("apps.worker.tasks.knowledge.process_document_task.delay") as mock_delay:
+        up = await client.post(f"{API}/knowledge/upload", headers=headers, files={"file": ("sop.txt", b"Check the stock weekly.")})
+    assert up.status_code == 202
+    with patch("apps.worker.tasks.knowledge.embedding_service.embed_documents", return_value=[[0.1] * settings.embedding_dimension]):
+        await process_document_task.run(**mock_delay.call_args.kwargs)
     await client.post(f"{API}/agents", headers=headers, json={"name": "A", "slug": "a", "type": "finance"})
     for page in ("home", "finance", "inventory", "procurement", "sales", "knowledge", "audit", "security", "operations", "activity"):
         response = await client.get(f"{API}/dashboard/{page}", headers=headers)

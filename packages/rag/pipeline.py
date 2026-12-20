@@ -156,7 +156,7 @@ class AdvancedRAGEngine:
         q_raw = question.strip()
         q_lower = q_raw.lower()
         from packages.rag.grounding import unicode_words
-        tokens = set(unicode_words(q_lower, extra_chars="_-"))
+        tokens = set(unicode_words(q_lower, extra_chars="_"))
 
         # Check for ambiguous or incomplete inquiries
         is_ambiguous = False

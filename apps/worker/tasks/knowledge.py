@@ -83,7 +83,7 @@ async def process_document_task(
                 doc.status = DocumentStatus.REJECTED
                 doc.is_indexed = False
             await session.commit()
-        if self.request.retries < self.max_retries:
+        if not isinstance(exc, ValueError) and self.request.retries < self.max_retries:
             raise self.retry(exc=exc, countdown=2 ** self.request.retries)
         return {"status": "failed", "document_id": document_id, "error": err_msg}
 
