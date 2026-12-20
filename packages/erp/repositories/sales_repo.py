@@ -796,6 +796,12 @@ class SalesRepository:
             created_by_id=issued_by_id,
         )
         cn.status = CreditNoteStatus.ISSUED
+        if cn.invoice_id:
+            inv_paid = sum((p.amount for p in inv.payments), Decimal("0"))
+            if inv.status in (InvoiceStatus.SENT, InvoiceStatus.OVERDUE) and (
+                inv_paid + existing_issued + cn.total_amount >= inv.total_amount
+            ):
+                inv.status = InvoiceStatus.PAID
         await self._session.flush()
         return cn
 
@@ -821,11 +827,21 @@ class SalesRepository:
         if cn.invoice_id:
             inv = await self._locked_invoice(organization_id, cn.invoice_id)
             total_paid = sum((p.amount for p in inv.payments), Decimal("0"))
-            existing_refunds = await self._invoice_refunds_total(organization_id, cn.invoice_id)
-            if existing_refunds + amount > total_paid:
+            total_issued_credits = await self._invoice_credit_notes_total(
+                organization_id,
+                cn.invoice_id,
+                statuses=(CreditNoteStatus.ISSUED, CreditNoteStatus.REFUNDED),
+            )
+            earlier_refunds = await self._invoice_refunds_total(organization_id, cn.invoice_id)
+            max_refundable = max(
+                Decimal("0"),
+                total_paid + total_issued_credits - inv.total_amount - earlier_refunds,
+            )
+            if amount > max_refundable:
                 raise ErpValidationError(
-                    f"Refund of {amount} would make total refunds ({existing_refunds + amount}) "
-                    f"exceed amount paid ({total_paid}) on invoice {inv.invoice_number}."
+                    f"Refund of {amount} exceeds the maximum refundable amount of {max_refundable} "
+                    f"on invoice {inv.invoice_number} (paid={total_paid}, credited={total_issued_credits}, "
+                    f"total={inv.total_amount}, refunded={earlier_refunds})."
                 )
         outstanding = cn.total_amount - sum((r.amount for r in cn.refunds), Decimal("0"))
         if amount > outstanding:

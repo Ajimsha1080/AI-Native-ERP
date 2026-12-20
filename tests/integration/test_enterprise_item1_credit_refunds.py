@@ -114,8 +114,8 @@ async def test_refund_cannot_exceed_amount_paid_on_invoice():
             cust, inv = await _seed_invoice(session, org_id, Decimal("500.00"), "USD")
             repo = SalesRepository(session)
 
-            # Customer paid only $150
-            await repo.record_payment(org_id, inv.id, Decimal("150.00"), date.today(), "wire")
+            # Customer paid $400 on a $500 invoice, then credited $200 -> max refundable = 400 + 200 - 500 = $100
+            await repo.record_payment(org_id, inv.id, Decimal("400.00"), date.today(), "wire")
 
             # Issued credit note for $200
             cn = await repo.create_credit_note(
@@ -129,15 +129,15 @@ async def test_refund_cannot_exceed_amount_paid_on_invoice():
             )
             await repo.issue_credit_note(org_id, cn.id)
 
-            # Refunding $180 > $150 paid must fail
+            # Refunding $180 > $100 max refundable must fail
             with pytest.raises(ErpValidationError, match="paid"):
                 await repo.record_refund(org_id, cn.id, Decimal("180.00"), date.today(), "wire")
 
-            # Refunding $100 <= $150 paid succeeds
+            # Refunding $100 <= $100 max refundable succeeds
             ref = await repo.record_refund(org_id, cn.id, Decimal("100.00"), date.today(), "wire")
             assert ref.amount == Decimal("100.00")
 
-            # Refunding another $60 would make total refunds $160 > $150 paid -> fail
+            # Refunding another $60 would exceed refundable balance -> fail
             with pytest.raises(ErpValidationError, match="paid"):
                 await repo.record_refund(org_id, cn.id, Decimal("60.00"), date.today(), "wire")
             await session.commit()
