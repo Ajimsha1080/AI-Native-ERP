@@ -94,6 +94,7 @@ async def import_connector_entities(
     sales_repo = SalesRepository(session)
 
     imported = 0
+    updated = 0
     skipped_duplicates = 0
     errors: List[Dict[str, Any]] = []
     pages_fetched = 0
@@ -123,7 +124,7 @@ async def import_connector_entities(
                             raise ErpValidationError("Product name is required.")
                         existing = (
                             await session.execute(
-                                select(Product.id).where(
+                                select(Product).where(
                                     Product.organization_id == organization_id,
                                     Product.sku == mapped["sku"],
                                     Product.is_deleted == False,  # noqa: E712
@@ -131,7 +132,16 @@ async def import_connector_entities(
                             )
                         ).scalar_one_or_none()
                         if existing is not None:
-                            skipped_duplicates += 1
+                            changed = False
+                            for field in ("name", "unit_price", "cost_price", "currency", "description"):
+                                new_val = mapped.get(field)
+                                if new_val is not None and getattr(existing, field, None) != new_val:
+                                    setattr(existing, field, new_val)
+                                    changed = True
+                            if changed:
+                                updated += 1
+                            else:
+                                skipped_duplicates += 1
                             continue
                         await inv_repo.create_product(organization_id=organization_id, **mapped)
                         imported += 1
@@ -139,7 +149,7 @@ async def import_connector_entities(
                         mapped = map_shopify_customer(raw) if provider == "shopify" else map_quickbooks_customer(raw)
                         if not mapped["name"]:
                             raise ErpValidationError("Customer name is required.")
-                        dup_q = select(Customer.id).where(
+                        dup_q = select(Customer).where(
                             Customer.organization_id == organization_id,
                             Customer.is_deleted == False,  # noqa: E712
                         )
@@ -147,8 +157,18 @@ async def import_connector_entities(
                             dup_q = dup_q.where(Customer.email == mapped["email"])
                         else:
                             dup_q = dup_q.where(Customer.name == mapped["name"])
-                        if (await session.execute(dup_q)).scalar_one_or_none() is not None:
-                            skipped_duplicates += 1
+                        existing_customer = (await session.execute(dup_q)).scalar_one_or_none()
+                        if existing_customer is not None:
+                            changed = False
+                            for field in ("name", "phone", "currency"):
+                                new_val = mapped.get(field)
+                                if new_val is not None and getattr(existing_customer, field, None) != new_val:
+                                    setattr(existing_customer, field, new_val)
+                                    changed = True
+                            if changed:
+                                updated += 1
+                            else:
+                                skipped_duplicates += 1
                             continue
                         await sales_repo.create_customer(organization_id=organization_id, **mapped)
                         imported += 1
@@ -169,6 +189,7 @@ async def import_connector_entities(
         "entity_type": entity,
         "pages_fetched": pages_fetched,
         "imported": imported,
+        "updated": updated,
         "skipped_duplicates": skipped_duplicates,
         "failed": len(errors),
         "errors": errors,

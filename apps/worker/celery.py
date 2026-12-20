@@ -107,6 +107,11 @@ celery_app.conf.update(
             "schedule": crontab(),
             "options": {"expires": 50},
         },
+        "import-active-connectors": {
+            "task": "connector.import_active_connectors",
+            "schedule": crontab(minute=15),
+            "options": {"expires": 30 * 60},
+        },
     },
     beat_schedule_filename="/tmp/celerybeat-schedule",  # nosec B108
 )

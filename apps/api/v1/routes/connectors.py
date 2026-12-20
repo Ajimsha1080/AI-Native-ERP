@@ -291,6 +291,64 @@ async def trigger_sync(connector_id: UUID, current_user: Manager, db: TenantDB):
     return SyncResponse(ok=ok, status=outcome.value, message=message, records_read=records)
 
 
+class ImportRequest(BaseModel):
+    entity_types: List[str] = Field(default_factory=lambda: ["products", "customers"])
+
+
+@router.post("/{connector_id}/import", status_code=status.HTTP_202_ACCEPTED)
+async def trigger_import(connector_id: UUID, current_user: Manager, db: TenantDB, data: Optional[ImportRequest] = None):
+    """Queue a background import of products/customers from a Shopify or QuickBooks connector."""
+    connector = await _get(db, connector_id, current_user.org_id, lock=True)
+    if connector.current_sync_status == SyncStatus.SYNCING:
+        raise HTTPException(status_code=409, detail="A sync or import is already running")
+    if (connector.provider or "").lower() not in ("shopify", "quickbooks"):
+        raise HTTPException(status_code=422, detail="Entity import is supported for Shopify and QuickBooks connectors.")
+    entity_types = (data.entity_types if data else ["products", "customers"]) or ["products", "customers"]
+    from apps.worker.tasks.connectors import import_connector_entities_task
+    try:
+        task = import_connector_entities_task.delay(str(current_user.org_id), str(connector.id), entity_types)
+    except Exception as exc:
+        logger.warning("Failed to queue connector import %s: %s", connector.id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Background worker queue is unavailable.")
+    return {
+        "ok": True,
+        "status": "queued",
+        "task_id": getattr(task, "id", None),
+        "message": f"Import queued for {connector.name} ({', '.join(entity_types)}).",
+    }
+
+
+@router.get("/{connector_id}/sync-logs")
+async def list_sync_logs(connector_id: UUID, current_user: CurrentUser, db: TenantDB, limit: int = 20):
+    """Return recent sync and import logs for a connector, including row-level errors."""
+    await _get(db, connector_id, current_user.org_id)
+    cap = max(1, min(limit, 100))
+    rows = (
+        await db.execute(
+            select(ConnectorSyncLog)
+            .where(ConnectorSyncLog.connector_id == connector_id)
+            .order_by(desc(ConnectorSyncLog.sync_start_time))
+            .limit(cap)
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": str(r.id),
+            "sync_type": r.sync_type,
+            "status": r.status.value if hasattr(r.status, "value") else str(r.status),
+            "sync_start_time": r.sync_start_time.isoformat() if r.sync_start_time else None,
+            "sync_end_time": r.sync_end_time.isoformat() if r.sync_end_time else None,
+            "duration_seconds": r.duration_seconds,
+            "total_records": r.total_records or 0,
+            "success_count": r.success_count or 0,
+            "failed_count": r.failed_count or 0,
+            "error_message": r.error_message,
+            "error_details": r.error_details,
+        }
+        for r in rows
+    ]
+
+
 @router.delete("/{connector_id}")
 async def delete_connector(connector_id: UUID, current_user: Admin, db: TenantDB):
     """Remove a connector and its stored credentials."""

@@ -111,3 +111,141 @@ async def sync_data_task(self, organization_id: str, connection_id: str) -> Dict
         "error": error,
         "duration_seconds": round(time.perf_counter() - started, 3),
     }
+
+
+@async_task(bind=True, name="connector.import_entities")
+async def import_connector_entities_task(
+    self,
+    organization_id: str,
+    connector_id: str,
+    entity_types: list[str] | None = None,
+) -> Dict[str, Any]:
+    """Import products and customers from a Connector into ERP tables with incremental cursor tracking."""
+    from packages.connectors.importer import import_connector_entities
+    from packages.database.models import Connector, ConnectorConfig, ConnectorStatus, ConnectorSyncLog, SyncStatus
+
+    org_uuid = UUID(organization_id)
+    conn_uuid = UUID(connector_id)
+    targets = entity_types or ["products", "customers"]
+    started_at = utc_now()
+
+    async with tenant_session(organization_id) as session:
+        connector = (
+            await session.execute(
+                select(Connector).where(Connector.id == conn_uuid, Connector.organization_id == org_uuid)
+            )
+        ).scalar_one_or_none()
+        if connector is None:
+            return {"status": "missing", "connector_id": connector_id}
+        config = (
+            await session.execute(
+                select(ConnectorConfig).where(
+                    ConnectorConfig.connector_id == connector.id, ConnectorConfig.config_type == "credentials"
+                )
+            )
+        ).scalar_one_or_none()
+        provider = find_provider(connector.provider or "")
+        if config is None or provider is None:
+            return {"status": "failed", "connector_id": connector_id, "error": "Missing credentials or provider"}
+
+        since = connector.last_sync_at
+        credentials = dict(config.connection_details or {})
+        connector.current_sync_status = SyncStatus.SYNCING
+        sync_log = ConnectorSyncLog(
+            connector_id=connector.id,
+            sync_type="import",
+            sync_start_time=started_at,
+            status=SyncStatus.SYNCING,
+        )
+        session.add(sync_log)
+        await session.commit()
+
+        adapter = build_connector(provider, org_uuid, credentials)
+        total_imported = 0
+        total_updated = 0
+        total_skipped = 0
+        all_errors: list[Dict[str, Any]] = []
+        fatal_error: str | None = None
+        try:
+            for entity in targets:
+                res = await import_connector_entities(
+                    session=session,
+                    organization_id=org_uuid,
+                    connector=adapter,
+                    provider=provider.id,
+                    entity_type=entity,
+                    since=since,
+                )
+                total_imported += int(res.get("imported", 0))
+                total_updated += int(res.get("updated", 0))
+                total_skipped += int(res.get("skipped_duplicates", 0))
+                for err in res.get("errors") or []:
+                    all_errors.append({"entity": entity, **err})
+        except Exception as exc:
+            logger.warning("Import for connector %s failed: %s", connector_id, type(exc).__name__)
+            fatal_error = _error_text(exc)
+        finally:
+            await adapter.disconnect()
+
+        if adapter.credentials != credentials:
+            config.connection_details = dict(adapter.credentials)
+        ended_at = utc_now()
+        sync_log.sync_end_time = ended_at
+        sync_log.duration_seconds = round((ended_at - started_at).total_seconds())
+        sync_log.total_records = total_imported + total_updated + total_skipped + len(all_errors)
+        sync_log.success_count = total_imported + total_updated
+        sync_log.failed_count = len(all_errors)
+        sync_log.error_message = fatal_error
+        sync_log.error_details = {"errors": all_errors[:100]} if all_errors else None
+
+        if fatal_error:
+            sync_log.status = SyncStatus.FAILED
+            connector.current_sync_status = SyncStatus.FAILED
+            connector.last_sync_error = fatal_error
+            connector.status = ConnectorStatus.ERROR
+            connector.sync_error_count = (connector.sync_error_count or 0) + 1
+        else:
+            sync_log.status = SyncStatus.PARTIAL if all_errors else SyncStatus.COMPLETED
+            connector.current_sync_status = sync_log.status
+            connector.last_sync_error = None
+            connector.last_sync_at = started_at  # advance cursor ONLY after success to the sync start time
+            connector.status = ConnectorStatus.CONNECTED
+            connector.sync_error_count = 0
+        await session.commit()
+
+    return {
+        "status": "failed" if fatal_error else ("partial" if all_errors else "completed"),
+        "connector_id": connector_id,
+        "imported": total_imported,
+        "updated": total_updated,
+        "skipped_duplicates": total_skipped,
+        "failed": len(all_errors),
+        "errors": all_errors[:20],
+        "error": fatal_error,
+    }
+
+
+@async_task(bind=True, name="connector.import_active_connectors")
+async def import_active_connectors_task(self) -> Dict[str, Any]:
+    """Queue incremental entity imports for active Shopify and QuickBooks connectors."""
+    from packages.database.core import AsyncSessionLocal
+    from packages.database.models import Connector, Organization
+
+    queued = 0
+    async with AsyncSessionLocal() as session:
+        orgs = (await session.execute(select(Organization.id).where(Organization.is_active == True))).scalars().all()  # noqa: E712
+    for org_id in orgs:
+        async with tenant_session(str(org_id)) as session:
+            conns = (
+                await session.execute(
+                    select(Connector.id).where(
+                        Connector.organization_id == org_id,
+                        Connector.is_active == True,  # noqa: E712
+                        Connector.provider.in_(("shopify", "quickbooks")),
+                    )
+                )
+            ).scalars().all()
+            for cid in conns:
+                import_connector_entities_task.delay(str(org_id), str(cid))
+                queued += 1
+    return {"queued": queued}
