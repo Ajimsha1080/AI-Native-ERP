@@ -50,6 +50,8 @@ export default function ApprovalsPage() {
 
   const [selectedItem, setSelectedItem] = useState<ApprovalItem | null>(null);
   const [editAmount, setEditAmount] = useState("");
+  const [editDelta, setEditDelta] = useState("");
+  const [editJournalLines, setEditJournalLines] = useState<Array<{ account_id: string; debit: string; credit: string }>>([]);
   const [editLines, setEditLines] = useState<LineItem[]>([]);
   const [editNotes, setEditNotes] = useState("");
   const [page, setPage] = useState(1);
@@ -118,13 +120,33 @@ export default function ApprovalsPage() {
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedItem || !canAuthorize || busyId) return;
-    setBusyId(selectedItem.id);
-    setActionNotice(null);
+    const isStock = selectedItem.title === "adjust_stock";
+    const isJournal = selectedItem.title === "post_journal_entry";
     const hasLines = editLines.length > 0;
     const payload: Record<string, unknown> = {
       description: editNotes ? `${selectedItem.subtitle} (Note: ${editNotes})` : selectedItem.subtitle,
     };
-    if (hasLines) {
+    if (isStock) {
+      const deltaNum = Number(editDelta);
+      if (!Number.isFinite(deltaNum) || deltaNum === 0) {
+        setActionNotice({ ok: false, text: "Quantity change must be a non-zero number." });
+        return;
+      }
+      payload.action_data = { delta: deltaNum };
+    } else if (isJournal) {
+      const parsed = editJournalLines.map((l) => ({
+        account_id: l.account_id,
+        debit: Number(l.debit || 0),
+        credit: Number(l.credit || 0),
+      }));
+      const totalDr = parsed.reduce((s, l) => s + l.debit, 0);
+      const totalCr = parsed.reduce((s, l) => s + l.credit, 0);
+      if (parsed.length < 2 || Math.abs(totalDr - totalCr) > 0.005 || totalDr <= 0) {
+        setActionNotice({ ok: false, text: "Journal entry total debit must equal total credit and be greater than zero." });
+        return;
+      }
+      payload.action_data = { lines: parsed };
+    } else if (hasLines) {
       payload.action_data = {
         lines: editLines.map((l) => ({
           product_id: l.product_id,
@@ -135,11 +157,15 @@ export default function ApprovalsPage() {
     } else {
       payload.amount = editAmount || selectedItem.amount;
     }
+    setBusyId(selectedItem.id);
+    setActionNotice(null);
     try {
       await apiClient.put(`/api/v1/actions/${selectedItem.id}`, payload);
       setSelectedItem(null);
       setEditNotes("");
       setEditLines([]);
+      setEditDelta("");
+      setEditJournalLines([]);
       setActionNotice({ ok: true, text: "Action parameters updated." });
       await fetchApprovals();
     } catch (err) {
@@ -356,6 +382,11 @@ export default function ApprovalsPage() {
                                 setActionNotice(null);
                                 setSelectedItem(item);
                                 setEditAmount(item.amount);
+                                setEditDelta("");
+                                setEditJournalLines([
+                                  { account_id: "", debit: "", credit: "" },
+                                  { account_id: "", debit: "", credit: "" },
+                                ]);
                                 setEditLines(item.line_items ? item.line_items.map((l) => ({ ...l })) : []);
                                 setEditNotes("");
                               }}
@@ -423,7 +454,76 @@ export default function ApprovalsPage() {
           >
             <h2 className="font-semibold text-lg" style={{ marginBottom: "16px" }}>Modify Action Parameters</h2>
             <form onSubmit={handleSaveEdit}>
-              {editLines.length > 0 ? (
+              {selectedItem.title === "adjust_stock" ? (
+                <div style={{ marginBottom: "16px" }}>
+                  <label htmlFor="edit-delta" className="text-xs font-semibold uppercase text-faint" style={{ display: "block", marginBottom: "6px" }}>
+                    Quantity Change (Delta)
+                  </label>
+                  <input
+                    id="edit-delta"
+                    type="number"
+                    step="0.01"
+                    required
+                    placeholder="e.g. 5 or -3"
+                    className="ai-cmd-input"
+                    style={{ width: "100%", padding: "10px 14px", fontSize: "14px" }}
+                    value={editDelta}
+                    onChange={(e) => setEditDelta(e.target.value)}
+                  />
+                </div>
+              ) : selectedItem.title === "post_journal_entry" ? (
+                <div style={{ marginBottom: "16px", display: "flex", flexDirection: "column", gap: "8px" }}>
+                  <label className="text-xs font-semibold uppercase text-faint">Journal Lines (Total Debit = Total Credit)</label>
+                  {editJournalLines.map((jl, idx) => (
+                    <div key={idx} style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: "8px" }}>
+                      <input
+                        type="text"
+                        placeholder="Account ID"
+                        aria-label={`Account ID line ${idx + 1}`}
+                        className="ai-cmd-input"
+                        value={jl.account_id}
+                        onChange={(e) => {
+                          const next = [...editJournalLines];
+                          next[idx] = { ...next[idx], account_id: e.target.value };
+                          setEditJournalLines(next);
+                        }}
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="Debit"
+                        aria-label={`Debit line ${idx + 1}`}
+                        className="ai-cmd-input"
+                        value={jl.debit}
+                        onChange={(e) => {
+                          const next = [...editJournalLines];
+                          next[idx] = { ...next[idx], debit: e.target.value };
+                          setEditJournalLines(next);
+                        }}
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="Credit"
+                        aria-label={`Credit line ${idx + 1}`}
+                        className="ai-cmd-input"
+                        value={jl.credit}
+                        onChange={(e) => {
+                          const next = [...editJournalLines];
+                          next[idx] = { ...next[idx], credit: e.target.value };
+                          setEditJournalLines(next);
+                        }}
+                      />
+                    </div>
+                  ))}
+                  <div className="text-xs text-dim">
+                    Total Debit: {editJournalLines.reduce((s, l) => s + Number(l.debit || 0), 0).toFixed(2)} · Total Credit:{" "}
+                    {editJournalLines.reduce((s, l) => s + Number(l.credit || 0), 0).toFixed(2)}
+                  </div>
+                </div>
+              ) : editLines.length > 0 ? (
                 <div style={{ marginBottom: "16px", display: "flex", flexDirection: "column", gap: "8px" }}>
                   <label className="text-xs font-semibold uppercase text-faint">Line Items (Qty & Unit Price)</label>
                   {editLines.map((li, idx) => (
