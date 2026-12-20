@@ -183,6 +183,8 @@ async def _run_agent_step(
     workflow: Workflow, step: Dict[str, Any], tools: AgentToolLayer, session: Any, inputs: Dict[str, Any]
 ) -> Dict[str, Any]:
     await PlanLimitEnforcer.check_token_budget(session, tools.organization_id)
+    # Release any row lock/transaction before calling the LLM or record_agent_run()
+    await session.commit()
     started = time.perf_counter()
     agent = BaseAgent(name=workflow.name, role=f"{workflow.category or 'general'} workflows")
     result = await agent.execute_task(step["prompt"], tools, context=inputs or None)

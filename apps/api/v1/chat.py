@@ -90,6 +90,7 @@ async def chat_with_agent(
 
     from packages.billing.plan_limits import PlanLimitEnforcer
     await PlanLimitEnforcer.check_token_budget(db, org_id, tokens_requested=100)
+    await db.commit()
 
     # -------------------------------------------------------------------------
     # LAYER 1: Ingress & Policy Guardrails (Anti-Spam, Rate Limit, Injection Scrub)
@@ -116,8 +117,7 @@ async def chat_with_agent(
             detail="AI Service Unavailable: No valid LLM or embedding provider credentials configured on server."
         )
 
-    # Release the open DB connection/transaction before calling the LLM and
-    # before record_agent_run() opens its own session (prevents lock/pool exhaustion).
+    # Release DB connection before calling the LLM and before record_agent_run() opens its own session.
     await db.commit()
 
     # -------------------------------------------------------------------------

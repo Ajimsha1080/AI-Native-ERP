@@ -44,7 +44,8 @@ class TokenBlacklist:
             import redis.asyncio as aioredis
             cls._redis_pool = aioredis.ConnectionPool.from_url(
                 settings.redis_url,
-                socket_connect_timeout=2.0,
+                socket_connect_timeout=0.3,
+                socket_timeout=0.5,
                 max_connections=50,
                 decode_responses=True
             )

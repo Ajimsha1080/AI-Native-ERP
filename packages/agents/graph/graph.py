@@ -30,6 +30,7 @@ async def check_token_budget(organization_id: UUID) -> None:
     async with AsyncSessionLocal() as session:
         await set_tenant_context(session, organization_id)
         await PlanLimitEnforcer.check_token_budget(session, organization_id)
+        await session.commit()
 
 
 def build_erp_graph():
