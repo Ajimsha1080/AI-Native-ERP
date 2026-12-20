@@ -8,11 +8,29 @@ import { EmptyState } from "../../components/EmptyState";
 import { ErrorState } from "../../components/ErrorState";
 import { RoleBadge } from "../../components/RoleBadge";
 
+interface LineItem {
+  product_id?: string;
+  product_name?: string;
+  sku?: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+  currency?: string;
+}
+
 interface ApprovalItem {
   id: string;
   title: string;
   subtitle: string;
   amount: string;
+  currency?: string;
+  vendor_name?: string | null;
+  product_name?: string | null;
+  warehouse_name?: string | null;
+  invoice_number?: string | null;
+  credit_note_number?: string | null;
+  reason?: string | null;
+  line_items?: LineItem[];
   agent: string;
   system: string;
   time: string;
@@ -245,13 +263,41 @@ export default function ApprovalsPage() {
                       </div>
                     </div>
 
-                    <div style={{ display: "flex", gap: "8px", alignItems: "center", marginBottom: "16px", fontSize: "12px" }}>
+                    <div style={{ display: "flex", gap: "8px", alignItems: "center", marginBottom: "12px", fontSize: "12px" }}>
                       <span className="badge ai">{item.agent}</span>
                       <span className="badge" style={{ background: "var(--surface-2)", color: "var(--text-dim)" }}>
                         {item.system}
                       </span>
+                      {item.currency && (
+                        <span className="badge" style={{ background: "var(--surface-2)", color: "var(--text)" }}>
+                          {item.currency}
+                        </span>
+                      )}
                       <span style={{ marginLeft: "auto", color: "var(--text-faint)", fontSize: "11px" }}>{item.time}</span>
                     </div>
+
+                    {(item.vendor_name || item.warehouse_name || item.invoice_number || item.credit_note_number || item.product_name || item.reason || (item.line_items && item.line_items.length > 0)) && (
+                      <div style={{ fontSize: "12px", color: "var(--text-dim)", background: "var(--surface-2)", padding: "10px 12px", borderRadius: "8px", marginBottom: "12px", display: "flex", flexDirection: "column", gap: "4px" }}>
+                        {item.vendor_name && <div><strong>Vendor:</strong> {item.vendor_name}</div>}
+                        {item.warehouse_name && <div><strong>Warehouse:</strong> {item.warehouse_name}</div>}
+                        {item.invoice_number && <div><strong>Invoice:</strong> {item.invoice_number}</div>}
+                        {item.credit_note_number && <div><strong>Credit note:</strong> {item.credit_note_number}</div>}
+                        {item.product_name && <div><strong>Product:</strong> {item.product_name}</div>}
+                        {item.reason && <div><strong>Reason:</strong> {item.reason}</div>}
+                        {item.line_items && item.line_items.length > 0 && (
+                          <div style={{ marginTop: "4px" }}>
+                            <strong>Line items:</strong>
+                            <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
+                              {item.line_items.map((li, idx) => (
+                                <li key={idx}>
+                                  {li.product_name || li.product_id || "Item"} × {li.quantity} @ {li.currency || item.currency || "USD"} {li.unit_price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} = {li.currency || item.currency || "USD"} {li.line_total.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {item.status === "pending" && (
                       <div style={{ display: "flex", gap: "8px", marginTop: "12px", borderTop: "1px solid var(--border-soft)", paddingTop: "12px" }}>
