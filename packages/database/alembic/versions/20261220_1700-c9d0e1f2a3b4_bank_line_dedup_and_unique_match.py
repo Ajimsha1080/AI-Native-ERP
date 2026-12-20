@@ -15,12 +15,21 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("bank_statement_lines", sa.Column("dedup_key", sa.String(length=64), nullable=True))
-    op.create_unique_constraint(
-        "uix_bank_stmt_line_org_dedup",
-        "bank_statement_lines",
-        ["organization_id", "dedup_key"],
-    )
+    conn = op.get_bind()
+    inspector = sa.inspect(conn)
+    cols = {c["name"] for c in inspector.get_columns("bank_statement_lines")}
+    uqs = {u["name"] for u in inspector.get_unique_constraints("bank_statement_lines")}
+    idxs = {i["name"] for i in inspector.get_indexes("bank_statement_lines")}
+
+    if "dedup_key" not in cols:
+        op.add_column("bank_statement_lines", sa.Column("dedup_key", sa.String(length=64), nullable=True))
+    if "uix_bank_stmt_line_org_dedup" not in uqs:
+        op.create_unique_constraint(
+            "uix_bank_stmt_line_org_dedup",
+            "bank_statement_lines",
+            ["organization_id", "dedup_key"],
+        )
+
     # Safe for existing data: if a payment was previously matched to multiple bank lines,
     # keep the earliest line matched and unmatch the duplicate references before adding the unique index.
     op.execute(
@@ -40,13 +49,14 @@ def upgrade() -> None:
         WHERE b.id = r.id AND r.rn > 1
         """
     )
-    op.create_index(
-        "uix_bank_stmt_line_org_payment",
-        "bank_statement_lines",
-        ["organization_id", "matched_payment_id"],
-        unique=True,
-        postgresql_where=sa.text("matched_payment_id IS NOT NULL"),
-    )
+    if "uix_bank_stmt_line_org_payment" not in idxs:
+        op.create_index(
+            "uix_bank_stmt_line_org_payment",
+            "bank_statement_lines",
+            ["organization_id", "matched_payment_id"],
+            unique=True,
+            postgresql_where=sa.text("matched_payment_id IS NOT NULL"),
+        )
 
 
 def downgrade() -> None:
