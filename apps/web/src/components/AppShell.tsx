@@ -15,7 +15,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     pathname === "/reset-password" ||
     pathname === "/verify" ||
     pathname === "/terms" ||
-    pathname === "/privacy";
+    pathname === "/privacy" ||
+    pathname === "/dev/components";
 
   return (
     <AuthProvider>
