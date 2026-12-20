@@ -178,3 +178,21 @@ async def recover_stuck_documents_task(self, organization_id: str, timeout_minut
             recovered += 1
         await session.commit()
     return {"organization_id": organization_id, "recovered": recovered}
+
+
+@async_task(bind=True, name="knowledge.recover_all_stuck_documents")
+async def recover_all_stuck_documents_task(self, timeout_minutes: int = 15) -> Dict[str, Any]:
+    """Queue stuck-document recovery for every active organization."""
+    from sqlalchemy import select
+    from packages.database.core import AsyncSessionLocal
+    from packages.database.models import Organization
+
+    async with AsyncSessionLocal() as session:
+        org_ids = (
+            await session.execute(select(Organization.id).where(Organization.is_active == True))  # noqa: E712
+        ).scalars().all()
+    queued = 0
+    for oid in org_ids:
+        recover_stuck_documents_task.delay(str(oid), timeout_minutes=timeout_minutes)
+        queued += 1
+    return {"queued": queued}

@@ -247,11 +247,17 @@ async def update_action(
         action.description = payload["description"]
 
     data = None
+    line_based = {"create_purchase_order", "post_journal_entry", "adjust_stock"}
     if "action_data" in payload:
         if not isinstance(payload["action_data"], dict):
             raise HTTPException(status_code=400, detail="action_data must be an object")
         data = dict(payload["action_data"])
     elif "amount" in payload:
+        if action.name in line_based:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Cannot set amount directly on '{action.name}'. Edit its lines (quantity/unit_price or debit/credit) via action_data.",
+            )
         data = dict(action.action_data or {})
         data["amount"] = str(payload["amount"]).replace("$", "").replace(",", "")
 

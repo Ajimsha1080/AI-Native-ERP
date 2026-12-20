@@ -131,14 +131,50 @@ async def get_home_data(
     )
     inventory_skus = (await db.execute(stmt_skus)).scalar() or 0
 
-    # Today's audit actions
-    now_utc = datetime.now(timezone.utc).replace(tzinfo=None).replace(tzinfo=None)
+    # Today's audit actions & summary counts for Analytics / Overview
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_date = now_utc.date()
     stmt_actions_today = select(func.count(AuditEvent.id)).where(
         AuditEvent.organization_id == org_id,
         AuditEvent.event_time >= today_start
     )
     actions_today = (await db.execute(stmt_actions_today)).scalar() or 0
+
+    pending_approvals_cnt = (
+        await db.execute(
+            select(func.count(Action.id)).where(
+                Action.organization_id == org_id,
+                Action.status == ActionStatus.APPROVAL_REQUIRED,
+            )
+        )
+    ).scalar() or 0
+
+    overdue_invoices_cnt = (
+        await db.execute(
+            select(func.count(Invoice.id)).where(
+                Invoice.organization_id == org_id,
+                Invoice.is_deleted == False,  # noqa: E712
+                or_(
+                    Invoice.status == InvoiceStatus.OVERDUE,
+                    and_(
+                        Invoice.status == InvoiceStatus.SENT,
+                        Invoice.due_date < today_date,
+                    ),
+                ),
+            )
+        )
+    ).scalar() or 0
+
+    low_stock_cnt = (
+        await db.execute(
+            select(func.count(StockLevel.id)).where(
+                StockLevel.organization_id == org_id,
+                StockLevel.reorder_point.isnot(None),
+                StockLevel.quantity_on_hand <= StockLevel.reorder_point,
+            )
+        )
+    ).scalar() or 0
 
     insights_list = [
         {
@@ -162,6 +198,10 @@ async def get_home_data(
         "inventory_skus": inventory_skus,
         "agent_actions_today": actions_today,
         "active_workflows": wf_cnt,
+        "active_agents": agent_cnt,
+        "pending_approvals": pending_approvals_cnt,
+        "overdue_invoices": overdue_invoices_cnt,
+        "low_stock_count": low_stock_cnt,
         "insights": insights_list,
         "approvals": approvals_list,
         "activity": activity_list

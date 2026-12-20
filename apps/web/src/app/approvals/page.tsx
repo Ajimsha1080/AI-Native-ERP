@@ -50,6 +50,7 @@ export default function ApprovalsPage() {
 
   const [selectedItem, setSelectedItem] = useState<ApprovalItem | null>(null);
   const [editAmount, setEditAmount] = useState("");
+  const [editLines, setEditLines] = useState<LineItem[]>([]);
   const [editNotes, setEditNotes] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(5);
@@ -117,16 +118,28 @@ export default function ApprovalsPage() {
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedItem || !canAuthorize || busyId) return;
-    const newAmount = editAmount || selectedItem.amount;
     setBusyId(selectedItem.id);
     setActionNotice(null);
+    const hasLines = editLines.length > 0;
+    const payload: Record<string, unknown> = {
+      description: editNotes ? `${selectedItem.subtitle} (Note: ${editNotes})` : selectedItem.subtitle,
+    };
+    if (hasLines) {
+      payload.action_data = {
+        lines: editLines.map((l) => ({
+          product_id: l.product_id,
+          quantity: Number(l.quantity),
+          unit_price: Number(l.unit_price),
+        })),
+      };
+    } else {
+      payload.amount = editAmount || selectedItem.amount;
+    }
     try {
-      await apiClient.put(`/api/v1/actions/${selectedItem.id}`, {
-        amount: newAmount,
-        description: editNotes ? `${selectedItem.subtitle} (Note: ${editNotes})` : selectedItem.subtitle,
-      });
+      await apiClient.put(`/api/v1/actions/${selectedItem.id}`, payload);
       setSelectedItem(null);
       setEditNotes("");
+      setEditLines([]);
       setActionNotice({ ok: true, text: "Action parameters updated." });
       await fetchApprovals();
     } catch (err) {
@@ -343,6 +356,7 @@ export default function ApprovalsPage() {
                                 setActionNotice(null);
                                 setSelectedItem(item);
                                 setEditAmount(item.amount);
+                                setEditLines(item.line_items ? item.line_items.map((l) => ({ ...l })) : []);
                                 setEditNotes("");
                               }}
                             >
@@ -409,18 +423,55 @@ export default function ApprovalsPage() {
           >
             <h2 className="font-semibold text-lg" style={{ marginBottom: "16px" }}>Modify Action Parameters</h2>
             <form onSubmit={handleSaveEdit}>
-              <div style={{ marginBottom: "16px" }}>
-                <label className="text-xs font-semibold uppercase text-faint" style={{ display: "block", marginBottom: "6px" }}>
-                  Adjusted Amount
-                </label>
-                <input
-                  type="text"
-                  className="ai-cmd-input"
-                  style={{ width: "100%", padding: "10px 14px", fontSize: "14px" }}
-                  value={editAmount}
-                  onChange={(e) => setEditAmount(e.target.value)}
-                />
-              </div>
+              {editLines.length > 0 ? (
+                <div style={{ marginBottom: "16px", display: "flex", flexDirection: "column", gap: "8px" }}>
+                  <label className="text-xs font-semibold uppercase text-faint">Line Items (Qty & Unit Price)</label>
+                  {editLines.map((li, idx) => (
+                    <div key={idx} style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: "8px", alignItems: "center" }}>
+                      <span className="text-xs">{li.product_name || li.product_id || `Line ${idx + 1}`}</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        aria-label={`Quantity line ${idx + 1}`}
+                        className="ai-cmd-input"
+                        value={li.quantity}
+                        onChange={(e) => {
+                          const next = [...editLines];
+                          next[idx] = { ...next[idx], quantity: Number(e.target.value) };
+                          setEditLines(next);
+                        }}
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        aria-label={`Unit price line ${idx + 1}`}
+                        className="ai-cmd-input"
+                        value={li.unit_price}
+                        onChange={(e) => {
+                          const next = [...editLines];
+                          next[idx] = { ...next[idx], unit_price: Number(e.target.value) };
+                          setEditLines(next);
+                        }}
+                      />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ marginBottom: "16px" }}>
+                  <label className="text-xs font-semibold uppercase text-faint" style={{ display: "block", marginBottom: "6px" }}>
+                    Adjusted Amount
+                  </label>
+                  <input
+                    type="text"
+                    className="ai-cmd-input"
+                    style={{ width: "100%", padding: "10px 14px", fontSize: "14px" }}
+                    value={editAmount}
+                    onChange={(e) => setEditAmount(e.target.value)}
+                  />
+                </div>
+              )}
               <div style={{ marginBottom: "20px" }}>
                 <label className="text-xs font-semibold uppercase text-faint" style={{ display: "block", marginBottom: "6px" }}>
                   Executive Notes

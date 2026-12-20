@@ -112,6 +112,11 @@ celery_app.conf.update(
             "schedule": crontab(minute=15),
             "options": {"expires": 30 * 60},
         },
+        "recover-stuck-documents": {
+            "task": "knowledge.recover_all_stuck_documents",
+            "schedule": crontab(minute="*/5"),
+            "options": {"expires": 4 * 60},
+        },
     },
     beat_schedule_filename="/tmp/celerybeat-schedule",  # nosec B108
 )
