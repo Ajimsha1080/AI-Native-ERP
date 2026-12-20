@@ -199,18 +199,22 @@ async def import_connector_entities_task(
                 entity_errors = res.get("errors") or []
                 for err in entity_errors:
                     all_errors.append({"entity": entity, **err})
+                first_started = res_state.get("first_started_at") or started_at.isoformat()
+                had_errors = bool(res_state.get("had_errors")) or bool(entity_errors)
                 if res.get("has_more"):
                     any_has_more = True
                     remaining_entities.append(entity)
                     import_resume[entity] = {
                         "page_info": res.get("next_page_info"),
                         "start_page": int(res.get("next_start_page") or 1),
+                        "first_started_at": first_started,
+                        "had_errors": had_errors,
                     }
                 else:
                     import_resume.pop(entity, None)
-                    if not entity_errors:
-                        # Advance this entity's cursor ONLY when no pages remain and no rows failed.
-                        import_cursors[entity] = started_at.isoformat()
+                    if not had_errors:
+                        # Advance this entity's cursor to the FIRST part's start time ONLY when no part had errors.
+                        import_cursors[entity] = first_started
         except Exception as exc:
             logger.warning("Import for connector %s failed: %s", connector_id, type(exc).__name__)
             fatal_error = _error_text(exc)
