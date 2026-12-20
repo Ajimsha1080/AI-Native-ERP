@@ -97,16 +97,22 @@ async def import_connector_entities(
     skipped_duplicates = 0
     errors: List[Dict[str, Any]] = []
     pages_fetched = 0
-    cursor_ts = since or datetime.now(timezone.utc)
+    cursor_ts = datetime.now(timezone.utc)
+    next_page_info: Optional[str] = None
 
     for page_num in range(1, max_pages + 1):
-        query: Dict[str, Any] = {"limit": page_size, "page": page_num}
-        if since is not None:
-            query["since"] = since
+        if provider == "shopify" and next_page_info:
+            query: Dict[str, Any] = {"limit": page_size, "page_info": next_page_info}
+        else:
+            query = {"limit": page_size, "page": page_num}
+            if since is not None:
+                query["since"] = since
         records = await connector.read(entity, query=query)
         pages_fetched += 1
         if not records:
             break
+        if provider == "shopify":
+            next_page_info = getattr(connector, "last_next_page_info", None)
 
         for idx, raw in enumerate(records, 1):
             try:
@@ -151,7 +157,10 @@ async def import_connector_entities(
             except Exception as exc:
                 errors.append({"page": page_num, "row": idx, "error": str(exc)})
 
-        if len(records) < page_size:
+        if provider == "shopify":
+            if not next_page_info:
+                break
+        elif len(records) < page_size:
             break
 
     await session.commit()
@@ -163,5 +172,5 @@ async def import_connector_entities(
         "skipped_duplicates": skipped_duplicates,
         "failed": len(errors),
         "errors": errors,
-        "synced_at": datetime.now(timezone.utc).isoformat() if not since else max(cursor_ts, since).isoformat(),
+        "synced_at": cursor_ts.isoformat(),
     }

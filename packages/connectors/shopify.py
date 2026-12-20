@@ -201,15 +201,25 @@ class ShopifyConnector(BaseConnector):
         url = f"{self.base_url}/{resource_name}.json"
         
         params = dict(query or {})
-        if "since" in params:
+        if "page_info" in params and params["page_info"]:
+            # Shopify cursor pagination forbids combining page_info with filters like updated_at_min
+            params = {"limit": params.get("limit", 50), "page_info": params["page_info"]}
+        elif "since" in params:
             since_val = params.pop("since")
             if isinstance(since_val, datetime):
                 params["updated_at_min"] = since_val.isoformat()
             else:
                 params["updated_at_min"] = str(since_val)
 
+        self.last_next_page_info: Optional[str] = None
         response = await self._request_with_retry("GET", url, params=params)
         if response.status_code == 200:
+            link_header = response.headers.get("Link") or response.headers.get("link") or ""
+            if 'rel="next"' in link_header:
+                import re
+                m = re.search(r'<[^>]*[?&]page_info=([^&>]+)[^>]*>;\s*rel="next"', link_header)
+                if m:
+                    self.last_next_page_info = m.group(1)
             data = response.json()
             return data.get(resource_name, [])
         else:

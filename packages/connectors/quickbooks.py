@@ -261,6 +261,8 @@ class QuickBooksConnector(BaseConnector):
             raise ValueError(f"Unsupported QuickBooks entity type: {entity_type}")
 
         limit = max(1, min(int(query.get("limit", 20)), 1000)) if query else 20
+        page = max(1, int(query.get("page", 1))) if query else 1
+        start_position = (page - 1) * limit + 1
         where_clause = ""
         if query and "since" in query:
             since_val = query["since"]
@@ -271,7 +273,7 @@ class QuickBooksConnector(BaseConnector):
             since_str = since_dt.strftime("%Y-%m-%dT%H:%M:%S%z")
             where_clause = f" WHERE MetaData.LastUpdatedTime > '{since_str}'"
 
-        sql = f"select * from {table_name}{where_clause} maxresults {limit}"  # nosec B608
+        sql = f"select * from {table_name}{where_clause} startposition {start_position} maxresults {limit}"  # nosec B608
         url = f"{self.base_url}/v3/company/{self.realm_id}/query"
         
         response = await self._request_with_retry("GET", url, params={"query": sql})
