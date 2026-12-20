@@ -90,6 +90,11 @@ jobs:
           alembic upgrade head
           alembic check
 
+      - name: Verify OpenAPI API Schema Is Up To Date
+        run: |
+          python scripts/generate_api_types.py
+          git diff --exit-code apps/web/src/lib/api-schema.ts
+
       - name: Run Pytest with Coverage
         run: |
           pytest --cov=apps --cov=packages --cov-report=term-missing --cov-fail-under=75
