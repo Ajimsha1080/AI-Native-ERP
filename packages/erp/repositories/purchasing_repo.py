@@ -402,9 +402,12 @@ class PurchasingRepository:
                 )
 
         total, tax = bill.total_amount, bill.tax_amount
-        lines = [(ledger.INVENTORY, total - tax, Decimal("0"))]
+        net = total - tax
+        # PO-linked bills clear Goods Received Not Invoiced (GRNI); non-PO bills debit Operating Expenses (never Inventory).
+        debit_role = ledger.GRNI if bill.purchase_order_id else ledger.OPERATING_EXPENSE
+        lines = [(debit_role, net, Decimal("0"))]
         if tax:
-            lines.append((ledger.STOCK_CHANGES, tax, Decimal("0")))
+            lines.append((ledger.PURCHASE_TAX, tax, Decimal("0")))
         lines.append((ledger.PAYABLE, Decimal("0"), total))
 
         await ledger.post(

@@ -203,7 +203,7 @@ class PurchasingService:
             description=f"Goods received for {po.po_number}",
             reference=f"receipt:{receipt.id}",
             currency=po.currency,
-            lines=[(ledger.INVENTORY, value, Decimal("0")), (ledger.PAYABLE, Decimal("0"), value)],
+            lines=[(ledger.INVENTORY, value, Decimal("0")), (ledger.GRNI, Decimal("0"), value)],
             created_by_id=received_by_id,
         )
 

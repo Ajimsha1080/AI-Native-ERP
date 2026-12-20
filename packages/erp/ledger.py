@@ -24,17 +24,23 @@ from packages.database.models.organization import Organization
 from packages.erp.validation import ErpValidationError
 
 CASH, RECEIVABLE, INVENTORY, PAYABLE = "cash", "receivable", "inventory", "payable"
+GRNI, PURCHASE_TAX, PURCHASE_PRICE_DIFF = "goods_received_not_invoiced", "purchase_tax", "purchase_price_diff"
+OPERATING_EXPENSE = "operating_expense"
 SALES_TAX, REVENUE, COST_OF_SALES, STOCK_CHANGES = "sales_tax", "revenue", "cost_of_sales", "stock_changes"
 
 SYSTEM_ACCOUNTS: Dict[str, Tuple[str, str, AccountType]] = {
     CASH: ("1000", "Cash and bank", AccountType.ASSET),
     RECEIVABLE: ("1100", "Accounts receivable", AccountType.ASSET),
     INVENTORY: ("1200", "Inventory", AccountType.ASSET),
+    PURCHASE_TAX: ("1300", "Input tax receivable", AccountType.ASSET),
     PAYABLE: ("2000", "Accounts payable", AccountType.LIABILITY),
+    GRNI: ("2100", "Goods received not invoiced", AccountType.LIABILITY),
     SALES_TAX: ("2200", "Sales tax payable", AccountType.LIABILITY),
     REVENUE: ("4000", "Sales revenue", AccountType.REVENUE),
     COST_OF_SALES: ("5000", "Cost of goods sold", AccountType.EXPENSE),
     STOCK_CHANGES: ("5100", "Inventory adjustments", AccountType.EXPENSE),
+    PURCHASE_PRICE_DIFF: ("5200", "Purchase price variance", AccountType.EXPENSE),
+    OPERATING_EXPENSE: ("5300", "Operating expenses", AccountType.EXPENSE),
 }
 DEBIT_TYPES = (AccountType.ASSET, AccountType.EXPENSE)
 ZERO = Decimal("0")
