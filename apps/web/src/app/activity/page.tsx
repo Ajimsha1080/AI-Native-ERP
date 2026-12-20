@@ -103,8 +103,9 @@ export default function ActivityPage() {
         {/* Toolbar */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-soft)', paddingBottom: '12px', gap: '16px' }}>
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <span className="text-xs text-dim font-semibold uppercase">Filter Agent:</span>
+            <label htmlFor="activity-agent-filter" className="text-xs text-dim font-semibold uppercase">Filter Agent:</label>
             <select
+              id="activity-agent-filter"
               value={agentFilter}
               onChange={(e) => { setAgentFilter(e.target.value); setCurrentPage(1); }}
               className="ai-cmd-input"
