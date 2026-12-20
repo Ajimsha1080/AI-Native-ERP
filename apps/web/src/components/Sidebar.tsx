@@ -6,7 +6,12 @@ import { useAuth } from "../lib/auth-context";
 
 export default function Sidebar() {
   const pathname = usePathname();
-  const { user, logout } = useAuth();
+  const { user, logout, canPerform } = useAuth();
+  const isAdmin = canPerform(["owner", "admin"]);
+  const canManage = canPerform(["owner", "admin", "manager"]);
+  const roleLabel = user?.role
+    ? user.role.charAt(0).toUpperCase() + user.role.slice(1).toLowerCase()
+    : "Signed in";
   
   return (
     <aside className="sidebar" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
@@ -50,16 +55,22 @@ export default function Sidebar() {
 
         <div className="nav-group">
           <div className="nav-label">Data & Integration</div>
-          <Link href="/connectors" className={`nav-item ${pathname === "/connectors" ? "active" : ""}`}>Integrations Hub</Link>
+          {canManage && (
+            <Link href="/connectors" className={`nav-item ${pathname === "/connectors" ? "active" : ""}`}>Integrations Hub</Link>
+          )}
           <Link href="/knowledge" className={`nav-item ${pathname === "/knowledge" ? "active" : ""}`}>Knowledge Base</Link>
         </div>
 
         <div className="nav-group">
           <div className="nav-label">Administration</div>
-          <Link href="/billing" className={`nav-item ${pathname === "/billing" ? "active" : ""}`}>Billing & Plans</Link>
-          <Link href="/admin" className={`nav-item ${pathname === "/admin" ? "active" : ""}`}>Admin Console</Link>
-          <Link href="/security" className={`nav-item ${pathname === "/security" ? "active" : ""}`}>Security</Link>
-          <Link href="/audit" className={`nav-item ${pathname === "/audit" ? "active" : ""}`}>Audit Logs</Link>
+          {isAdmin && (
+            <>
+              <Link href="/billing" className={`nav-item ${pathname === "/billing" ? "active" : ""}`}>Billing & Plans</Link>
+              <Link href="/admin" className={`nav-item ${pathname === "/admin" ? "active" : ""}`}>Admin Console</Link>
+              <Link href="/security" className={`nav-item ${pathname === "/security" ? "active" : ""}`}>Security</Link>
+              <Link href="/audit" className={`nav-item ${pathname === "/audit" ? "active" : ""}`}>Audit Logs</Link>
+            </>
+          )}
           <Link href="/settings" className={`nav-item ${pathname === "/settings" ? "active" : ""}`}>Settings</Link>
         </div>
       </nav>
@@ -75,7 +86,7 @@ export default function Sidebar() {
               {user?.email || "Enterprise User"}
             </div>
             <div style={{ fontSize: "11px", color: "var(--text-faint)" }}>
-              Org Admin
+              {roleLabel}
             </div>
           </div>
         </div>

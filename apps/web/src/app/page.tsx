@@ -142,15 +142,6 @@ function AICommandCenterContent() {
     }
   };
 
-  const handleAction = (actionIdx: number, msgIdx: number, type: string) => {
-    const newMessages = [...messages];
-    const msg = newMessages[msgIdx];
-    if (msg.data && msg.data.actions && msg.data.actions[actionIdx]) {
-      msg.data.actions[actionIdx].status = type === 'approve' ? 'Approved → Executing → Completed' : type === 'reject' ? 'Rejected' : 'Modifying...';
-    }
-    setMessages(newMessages);
-  };
-
   return (
     <main className="main" style={{ display: 'flex', flexDirection: 'row', gap: '0', height: '100vh', overflow: 'hidden' }}>
       
@@ -345,9 +336,9 @@ function AICommandCenterContent() {
                                       </div>
                                     ) : (
                                       <div style={{ display: 'flex', gap: '8px' }}>
-                                        <button className="btn btn-primary" onClick={() => handleAction(i, idx, 'approve')}>Approve</button>
-                                        <button className="btn btn-secondary" onClick={() => handleAction(i, idx, 'modify')}>Modify</button>
-                                        <button className="btn btn-secondary" onClick={() => handleAction(i, idx, 'reject')}>Reject</button>
+                                        <Link href="/approvals" className="btn btn-primary" style={{ textDecoration: 'none' }}>
+                                          Review in Approvals
+                                        </Link>
                                       </div>
                                     )}
                                   </div>

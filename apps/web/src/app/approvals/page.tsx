@@ -45,6 +45,8 @@ export default function ApprovalsPage() {
   const [items, setItems] = useState<ApprovalItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
   const [selectedItem, setSelectedItem] = useState<ApprovalItem | null>(null);
   const [editAmount, setEditAmount] = useState("");
@@ -72,61 +74,67 @@ export default function ApprovalsPage() {
   }, [fetchApprovals]);
 
   const handleApprove = async (id: string) => {
-    if (!canAuthorize) return;
-    setItems((prev) => prev.map((item) => (item.id === id ? { ...item, status: "approved" } : item)));
-    if (selectedItem?.id === id) setSelectedItem(null);
-
+    if (!canAuthorize || busyId) return;
+    setBusyId(id);
+    setActionNotice(null);
     try {
       await apiClient.post(`/api/v1/actions/${id}/approve`, {
         action_on_action: "approve",
         comments: "Approved via Approvals Gate",
       });
+      setSelectedItem((cur) => (cur?.id === id ? null : cur));
+      setActionNotice({ ok: true, text: "Approval recorded." });
+      await fetchApprovals();
     } catch (err) {
-      console.error("Approval error:", err);
+      const msg = err instanceof Error ? err.message : "Approval failed. No changes were saved.";
+      setActionNotice({ ok: false, text: msg });
+      await fetchApprovals();
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleReject = async (id: string) => {
-    if (!canAuthorize) return;
-    setItems((prev) => prev.map((item) => (item.id === id ? { ...item, status: "rejected" } : item)));
-    if (selectedItem?.id === id) setSelectedItem(null);
-
+    if (!canAuthorize || busyId) return;
+    setBusyId(id);
+    setActionNotice(null);
     try {
       await apiClient.post(`/api/v1/actions/${id}/reject`, {
         rejection_reason: "Declined by Executive via Approvals Gate",
       });
+      setSelectedItem((cur) => (cur?.id === id ? null : cur));
+      setActionNotice({ ok: true, text: "Action rejected." });
+      await fetchApprovals();
     } catch (err) {
-      console.error("Rejection error:", err);
+      const msg = err instanceof Error ? err.message : "Rejection failed. No changes were saved.";
+      setActionNotice({ ok: false, text: msg });
+      await fetchApprovals();
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedItem || !canAuthorize) return;
-
+    if (!selectedItem || !canAuthorize || busyId) return;
     const newAmount = editAmount || selectedItem.amount;
-    setItems((prev) =>
-      prev.map((item) =>
-        item.id === selectedItem.id
-          ? {
-              ...item,
-              amount: newAmount,
-              details: [...(item.details || []), `Modified by Executive: ${editNotes || "Adjusted parameter"}`],
-            }
-          : item
-      )
-    );
-
+    setBusyId(selectedItem.id);
+    setActionNotice(null);
     try {
       await apiClient.put(`/api/v1/actions/${selectedItem.id}`, {
         amount: newAmount,
         description: editNotes ? `${selectedItem.subtitle} (Note: ${editNotes})` : selectedItem.subtitle,
       });
+      setSelectedItem(null);
+      setEditNotes("");
+      setActionNotice({ ok: true, text: "Action parameters updated." });
+      await fetchApprovals();
     } catch (err) {
-      console.error("Edit error:", err);
+      const msg = err instanceof Error ? err.message : "Failed to save adjustments. The action was not changed.";
+      setActionNotice({ ok: false, text: msg });
+    } finally {
+      setBusyId(null);
     }
-
-    setSelectedItem(null);
   };
 
   const filteredItems = useMemo(() => {
@@ -152,6 +160,22 @@ export default function ApprovalsPage() {
       </div>
 
       <div className="content">
+        {actionNotice && (
+          <div
+            role={actionNotice.ok ? "status" : "alert"}
+            style={{
+              marginBottom: "16px",
+              padding: "12px 14px",
+              borderRadius: "8px",
+              fontSize: "13px",
+              border: `1px solid ${actionNotice.ok ? "var(--verified)" : "var(--danger)"}`,
+              color: actionNotice.ok ? "var(--verified)" : "var(--danger)",
+              background: "var(--surface)",
+            }}
+          >
+            {actionNotice.text}
+          </div>
+        )}
         {/* KPI Metrics */}
         <div className="kpi-grid" style={{ marginBottom: "24px" }}>
           <div className="kpi-card">
@@ -306,16 +330,20 @@ export default function ApprovalsPage() {
                             <button
                               className="btn btn-secondary"
                               style={{ color: "var(--danger)", fontSize: "12px" }}
+                              disabled={busyId === item.id}
                               onClick={() => handleReject(item.id)}
                             >
-                              ✕ Reject
+                              {busyId === item.id ? "Working..." : "✕ Reject"}
                             </button>
                             <button
                               className="btn btn-secondary"
                               style={{ fontSize: "12px" }}
+                              disabled={busyId === item.id}
                               onClick={() => {
+                                setActionNotice(null);
                                 setSelectedItem(item);
                                 setEditAmount(item.amount);
+                                setEditNotes("");
                               }}
                             >
                               ✎ Modify
@@ -323,9 +351,10 @@ export default function ApprovalsPage() {
                             <button
                               className="btn btn-primary"
                               style={{ background: "var(--verified)", color: "#ffffff", marginLeft: "auto", fontSize: "12px" }}
+                              disabled={busyId === item.id}
                               onClick={() => handleApprove(item.id)}
                             >
-                              ✓ Approve & Execute
+                              {busyId === item.id ? "Working..." : "✓ Approve & Execute"}
                             </button>
                           </>
                         ) : (
@@ -404,12 +433,17 @@ export default function ApprovalsPage() {
                   onChange={(e) => setEditNotes(e.target.value)}
                 />
               </div>
+              {actionNotice && !actionNotice.ok && (
+                <div role="alert" style={{ marginBottom: "12px", fontSize: "13px", color: "var(--danger)" }}>
+                  {actionNotice.text}
+                </div>
+              )}
               <div style={{ display: "flex", gap: "12px", justifyContent: "flex-end" }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setSelectedItem(null)}>
+                <button type="button" className="btn btn-secondary" disabled={busyId === selectedItem.id} onClick={() => setSelectedItem(null)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary">
-                  Save Adjustments
+                <button type="submit" className="btn btn-primary" disabled={busyId === selectedItem.id}>
+                  {busyId === selectedItem.id ? "Saving..." : "Save Adjustments"}
                 </button>
               </div>
             </form>
