@@ -386,10 +386,15 @@ async def execute_agent(
     from packages.billing.usage import finalize_reservation
 
     org_id = current_user.organization_id
+    est_tokens = PlanLimitEnforcer.estimate_reservation_tokens(
+        execution_data.prompt,
+        max_output_tokens=agent.model_max_tokens or 1024,
+        max_rounds=min(agent.max_execution_steps or 3, 5),
+    )
     reservation_id = await PlanLimitEnforcer.reserve_tokens(
         db,
         org_id,
-        tokens_requested=100,
+        tokens_requested=est_tokens,
         user_id=current_user.id,
         graph_name=f"agent:{agent.slug}",
         prompt=execution_data.prompt,

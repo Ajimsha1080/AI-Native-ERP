@@ -32,7 +32,9 @@ for (const vp of VIEWPORTS) {
         });
 
         await page.goto(path, { waitUntil: "domcontentloaded" });
-        const bodyText = (await page.textContent("body")) || "";
+        await page.waitForTimeout(300);
+        // Use innerText so Next.js <script> payloads containing "undefined" are ignored
+        const bodyText = await page.evaluate(() => document.body.innerText || "");
         expect(bodyText).not.toContain("NaN");
         expect(bodyText).not.toContain("undefined");
 

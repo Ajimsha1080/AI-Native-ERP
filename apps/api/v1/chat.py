@@ -91,8 +91,9 @@ async def chat_with_agent(
     from packages.billing.plan_limits import PlanLimitEnforcer
     from packages.billing.usage import LLMUsage, finalize_reservation
 
+    est_tokens = PlanLimitEnforcer.estimate_reservation_tokens(last_user_message, max_output_tokens=1024, max_rounds=2)
     reservation_id = await PlanLimitEnforcer.reserve_tokens(
-        db, org_id, tokens_requested=100, user_id=current_user.user_id, graph_name="chat", prompt=last_user_message
+        db, org_id, tokens_requested=est_tokens, user_id=current_user.user_id, graph_name="chat", prompt=last_user_message
     )
     await db.commit()
 

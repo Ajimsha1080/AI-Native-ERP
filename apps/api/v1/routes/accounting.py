@@ -353,6 +353,60 @@ async def list_bank_statement_lines(current_user: CurrentUser, db: TenantDB):
     ]
 
 
+@router.get("/bank-statements/{line_id}/candidates")
+async def list_bank_line_candidates(line_id: UUID, current_user: CurrentUser, db: TenantDB):
+    """Return unmatched payments with the exact same amount and currency as the bank line."""
+    from packages.database.models.erp.sales import Customer
+
+    rec = (
+        await db.execute(
+            select(BankStatementLineRecord).where(
+                BankStatementLineRecord.id == line_id,
+                BankStatementLineRecord.organization_id == current_user.org_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Bank statement line not found.")
+    if rec.amount <= 0:
+        return []
+    matched_ids = set(
+        (
+            await db.execute(
+                select(BankStatementLineRecord.matched_payment_id).where(
+                    BankStatementLineRecord.organization_id == current_user.org_id,
+                    BankStatementLineRecord.matched_payment_id.isnot(None),
+                )
+            )
+        ).scalars().all()
+    )
+    rows = (
+        await db.execute(
+            select(Payment, Invoice.invoice_number, Invoice.currency, Customer.name)
+            .join(Invoice, Invoice.id == Payment.invoice_id)
+            .outerjoin(Customer, Customer.id == Invoice.customer_id)
+            .where(
+                Payment.organization_id == current_user.org_id,
+                Payment.amount == rec.amount,
+                Invoice.currency == rec.currency,
+            )
+            .order_by(Payment.payment_date.desc())
+        )
+    ).all()
+    return [
+        {
+            "payment_id": str(pay.id),
+            "customer_name": cust_name or "—",
+            "invoice_number": inv_num or "—",
+            "payment_date": pay.payment_date.isoformat() if pay.payment_date else None,
+            "amount": str(pay.amount),
+            "currency": (curr or "USD").upper(),
+        }
+        for pay, inv_num, curr, cust_name in rows
+        if pay.id not in matched_ids
+    ]
+
+
 @router.post("/bank-statements/{line_id}/match")
 async def manual_match_bank_line(line_id: UUID, body: ManualMatchRequest, current_user: Manager, db: TenantDB):
     rec = (
@@ -586,6 +640,19 @@ async def upsert_budget(body: BudgetUpsertRequest, current_user: Manager, db: Te
     }
 
 
+@router.delete("/budgets/{budget_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_budget(budget_id: UUID, current_user: Manager, db: TenantDB):
+    rec = (
+        await db.execute(
+            select(Budget).where(Budget.id == budget_id, Budget.organization_id == current_user.org_id)
+        )
+    ).scalar_one_or_none()
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Budget not found.")
+    await db.delete(rec)
+    await db.commit()
+
+
 @router.get("/budgets/variance")
 async def get_budget_variance(current_user: CurrentUser, db: TenantDB, period: Optional[str] = None):
     if period:
@@ -598,9 +665,14 @@ async def get_budget_variance(current_user: CurrentUser, db: TenantDB, period: O
         return []
 
     actuals: dict[tuple, Decimal] = {}
+    invalid_periods: set[str] = set()
     unique_periods = {b.period for b in budget_rows}
     for p in unique_periods:
-        start_d, end_d = _parse_period_bounds(p)
+        try:
+            start_d, end_d = _parse_period_bounds(p)
+        except HTTPException:
+            invalid_periods.add(p)
+            continue
         actual_rows = (
             await db.execute(
                 select(
@@ -629,7 +701,15 @@ async def get_budget_variance(current_user: CurrentUser, db: TenantDB, period: O
             actuals[(code, p, (curr or "USD").upper())] = val
 
     lines = [BudgetLine(b.account_code, b.period, b.currency, b.amount) for b in budget_rows]
-    return budget_vs_actuals(lines, actuals)
+    report = budget_vs_actuals(lines, actuals)
+    for b, row in zip(budget_rows, report):
+        row["id"] = str(b.id)
+        if b.period in invalid_periods:
+            row["invalid_period"] = True
+            row["warning"] = "Invalid period format. Use YYYY, YYYY-Qn, or YYYY-MM."
+        else:
+            row["invalid_period"] = False
+    return report
 
 
 @router.post("/fixed-assets", status_code=status.HTTP_201_CREATED)

@@ -45,17 +45,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
   const router = useRouter();
 
-  const checkAuth = async () => {
+  const checkAuth = async (attempt = 0) => {
     try {
       const res = await fetch("/api/auth/me", { credentials: "include" });
       if (res.ok) {
         const data = await res.json();
         setUser(data.user);
+      } else if (res.status === 429 || res.status >= 500) {
+        // Keep current user on transient rate-limit or server error and retry once
+        if (attempt < 1) {
+          window.setTimeout(() => checkAuth(attempt + 1), 1500);
+        }
       } else {
         setUser(null);
       }
     } catch {
-      setUser(null);
+      // Keep current user on transient network failure and retry once
+      if (attempt < 1) {
+        window.setTimeout(() => checkAuth(attempt + 1), 1500);
+      }
     } finally {
       setIsLoading(false);
     }

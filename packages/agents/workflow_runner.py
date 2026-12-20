@@ -183,10 +183,11 @@ async def _run_agent_step(
 ) -> Dict[str, Any]:
     from packages.billing.usage import LLMUsage, finalize_reservation
 
+    est_tokens = PlanLimitEnforcer.estimate_reservation_tokens(step["prompt"], max_output_tokens=1024, max_rounds=2)
     reservation_id = await PlanLimitEnforcer.reserve_tokens(
         session,
         tools.organization_id,
-        tokens_requested=100,
+        tokens_requested=est_tokens,
         user_id=tools.user_id,
         graph_name=f"workflow:{workflow.slug}",
         prompt=step["prompt"],

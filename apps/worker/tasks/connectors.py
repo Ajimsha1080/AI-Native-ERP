@@ -152,6 +152,7 @@ async def import_connector_entities_task(
 
         meta = dict(connector.meta_data or {})
         import_cursors = dict(meta.get("last_import_at") or {})
+        import_resume = dict(meta.get("import_resume") or {})
         credentials = dict(config.connection_details or {})
         connector.current_sync_status = SyncStatus.SYNCING
         sync_log = ConnectorSyncLog(
@@ -169,19 +170,29 @@ async def import_connector_entities_task(
         total_skipped = 0
         all_errors: list[Dict[str, Any]] = []
         any_has_more = False
+        remaining_entities: list[str] = []
         fatal_error: str | None = None
         try:
             for entity in targets:
                 raw_cursor = import_cursors.get(entity)
                 since = _dt.fromisoformat(raw_cursor) if raw_cursor else None
-                res = await import_connector_entities(
-                    session=session,
-                    organization_id=org_uuid,
-                    connector=adapter,
-                    provider=provider.id,
-                    entity_type=entity,
-                    since=since,
-                )
+                res_state = dict(import_resume.get(entity) or {})
+                try:
+                    res = await import_connector_entities(
+                        session=session,
+                        organization_id=org_uuid,
+                        connector=adapter,
+                        provider=provider.id,
+                        entity_type=entity,
+                        since=since,
+                        resume_page_info=res_state.get("page_info"),
+                        resume_start_page=int(res_state.get("start_page") or 1),
+                    )
+                except Exception as exc:
+                    # If a Shopify page_info cursor expired (HTTP 400/422/404), clear resume state so next run restarts safely.
+                    if res_state.get("page_info") and getattr(exc, "status_code", None) in (400, 404, 422):
+                        import_resume.pop(entity, None)
+                    raise
                 total_imported += int(res.get("imported", 0))
                 total_updated += int(res.get("updated", 0))
                 total_skipped += int(res.get("skipped_duplicates", 0))
@@ -190,9 +201,16 @@ async def import_connector_entities_task(
                     all_errors.append({"entity": entity, **err})
                 if res.get("has_more"):
                     any_has_more = True
-                elif not entity_errors:
-                    # Advance this entity's cursor ONLY when no pages remain and no rows failed.
-                    import_cursors[entity] = started_at.isoformat()
+                    remaining_entities.append(entity)
+                    import_resume[entity] = {
+                        "page_info": res.get("next_page_info"),
+                        "start_page": int(res.get("next_start_page") or 1),
+                    }
+                else:
+                    import_resume.pop(entity, None)
+                    if not entity_errors:
+                        # Advance this entity's cursor ONLY when no pages remain and no rows failed.
+                        import_cursors[entity] = started_at.isoformat()
         except Exception as exc:
             logger.warning("Import for connector %s failed: %s", connector_id, type(exc).__name__)
             fatal_error = _error_text(exc)
@@ -216,11 +234,14 @@ async def import_connector_entities_task(
             connector.last_sync_error = fatal_error
             connector.status = ConnectorStatus.ERROR
             connector.sync_error_count = (connector.sync_error_count or 0) + 1
+            meta["import_resume"] = import_resume
+            connector.meta_data = meta
         else:
             sync_log.status = SyncStatus.PARTIAL if (all_errors or any_has_more) else SyncStatus.COMPLETED
             connector.current_sync_status = sync_log.status
             connector.last_sync_error = None
             meta["last_import_at"] = import_cursors
+            meta["import_resume"] = import_resume
             connector.meta_data = meta
             if not any_has_more and not all_errors:
                 connector.last_sync_at = started_at
@@ -228,8 +249,12 @@ async def import_connector_entities_task(
             connector.sync_error_count = 0
         await session.commit()
 
+        if not fatal_error and remaining_entities:
+            import_connector_entities_task.delay(organization_id, connector_id, remaining_entities)
+
     return {
-        "status": "failed" if fatal_error else ("partial" if all_errors else "completed"),
+        "status": "failed" if fatal_error else ("partial" if (all_errors or any_has_more) else "completed"),
+        "has_more": any_has_more,
         "connector_id": connector_id,
         "imported": total_imported,
         "updated": total_updated,

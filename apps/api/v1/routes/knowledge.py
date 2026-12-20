@@ -310,8 +310,9 @@ async def _answer(
     """Answer from this tenant's documents, within the plan's token budget."""
     from packages.billing.usage import finalize_reservation
 
+    est_tokens = PlanLimitEnforcer.estimate_reservation_tokens(question, max_output_tokens=1024, max_rounds=1)
     reservation_id = await PlanLimitEnforcer.reserve_tokens(
-        db, user.org_id, tokens_requested=100, user_id=user.user_id, graph_name="knowledge", prompt=question
+        db, user.org_id, tokens_requested=est_tokens, user_id=user.user_id, graph_name="knowledge", prompt=question
     )
     engine = await tenant_index.engine_for(db, user.org_id)
     # Release the open DB transaction/connection before waiting on the AI model.

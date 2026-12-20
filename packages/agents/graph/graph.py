@@ -35,16 +35,19 @@ async def check_token_budget(organization_id: UUID) -> None:
 
 async def reserve_token_budget(
     organization_id: UUID,
-    tokens_requested: int = 100,
+    tokens_requested: Optional[int] = None,
     user_id: Optional[UUID] = None,
     graph_name: str = "erp_assistant",
     prompt: str = "[token reservation]",
 ) -> UUID:
     """Atomically reserve estimated tokens in a short locked transaction and release the lock immediately."""
+    est = tokens_requested if tokens_requested is not None else PlanLimitEnforcer.estimate_reservation_tokens(
+        prompt, max_output_tokens=1024, max_rounds=2
+    )
     async with AsyncSessionLocal() as session:
         await set_tenant_context(session, organization_id)
         reservation_id = await PlanLimitEnforcer.reserve_tokens(
-            session, organization_id, tokens_requested=tokens_requested, user_id=user_id,
+            session, organization_id, tokens_requested=est, user_id=user_id,
             graph_name=graph_name, prompt=prompt,
         )
         await session.commit()

@@ -104,7 +104,7 @@ class Settings(BaseSettings):
 
     # Rate Limiting
     rate_limit_enabled: bool = True
-    rate_limit_requests: int = 100
+    rate_limit_requests: int = 600
     rate_limit_period: int = 60
 
     # Session

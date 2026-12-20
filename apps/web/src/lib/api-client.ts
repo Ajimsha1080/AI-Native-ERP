@@ -4,6 +4,8 @@
  */
 
 import { errorText } from "./api-error";
+export type { ApiPath } from "./api-schema";
+export { API_PATHS } from "./api-schema";
 
 // In the browser the API is under the same address as the web app (see rewrites in next.config.ts)
 const API_BASE = typeof window !== "undefined" ? "" : process.env.INTERNAL_API_URL || "http://127.0.0.1:8010";

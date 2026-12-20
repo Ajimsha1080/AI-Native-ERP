@@ -44,9 +44,9 @@ async def test_knowledge_answer_releases_db_transaction_before_llm_call():
 
     fake_engine.answer_question = fake_answer_question
 
-    with patch("apps.api.v1.routes.knowledge.PlanLimitEnforcer.check_token_budget", new=AsyncMock()), \
+    with patch("apps.api.v1.routes.knowledge.PlanLimitEnforcer.reserve_tokens", new=AsyncMock(return_value=uuid4())), \
          patch("apps.api.v1.routes.knowledge.tenant_index.engine_for", new=AsyncMock(return_value=fake_engine)), \
-         patch("apps.api.v1.routes.knowledge.record_agent_run", new=AsyncMock()):
+         patch("packages.billing.usage.finalize_reservation", new=AsyncMock()):
         res = await _answer(fake_db, user, "What is policy?", "global", 5, LLMUsage())
 
     assert res.answer == "Test answer"

@@ -119,7 +119,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               {children}
             </div>
             <CommandPalette />
-            <ChatWidget />
+            {pathname !== "/" && <ChatWidget />}
           </div>
         )}
       </ConfirmProvider>

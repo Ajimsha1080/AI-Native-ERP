@@ -154,6 +154,17 @@ class PlanLimitEnforcer:
                 f"'{details['plan']}' plan. It resets at midnight UTC."
             )
 
+    @staticmethod
+    def estimate_reservation_tokens(
+        prompt: str,
+        max_output_tokens: int = 1024,
+        max_rounds: int = 1,
+    ) -> int:
+        """Conservative upper-bound estimate: (approx input tokens + max output tokens) * rounds."""
+        input_est = max(64, (len(prompt or "") // 3) + 256)
+        per_round = input_est + max(128, int(max_output_tokens or 1024))
+        return max(1, per_round * max(1, int(max_rounds or 1)))
+
     @classmethod
     async def reserve_tokens(
         cls,

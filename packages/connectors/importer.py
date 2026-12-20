@@ -98,6 +98,8 @@ async def import_connector_entities(
     since: Optional[datetime] = None,
     page_size: int = 50,
     max_pages: int = 20,
+    resume_page_info: Optional[str] = None,
+    resume_start_page: int = 1,
 ) -> Dict[str, Any]:
     """
     Pull pages from a Shopify or QuickBooks connector, map fields, deduplicate, and
@@ -116,9 +118,12 @@ async def import_connector_entities(
     pages_fetched = 0
     has_more = False
     cursor_ts = datetime.now(timezone.utc)
-    next_page_info: Optional[str] = None
+    next_page_info: Optional[str] = resume_page_info
+    start_page = max(1, int(resume_start_page or 1))
+    last_page_num = start_page - 1
 
-    for page_num in range(1, max_pages + 1):
+    for page_num in range(start_page, start_page + max_pages):
+        last_page_num = page_num
         if provider == "shopify" and next_page_info:
             query: Dict[str, Any] = {"limit": page_size, "page_info": next_page_info}
         else:
@@ -240,6 +245,8 @@ async def import_connector_entities(
         "entity_type": entity,
         "pages_fetched": pages_fetched,
         "has_more": has_more,
+        "next_page_info": next_page_info if has_more and provider == "shopify" else None,
+        "next_start_page": (last_page_num + 1) if has_more and provider != "shopify" else 1,
         "imported": imported,
         "updated": updated,
         "skipped_duplicates": skipped_duplicates,

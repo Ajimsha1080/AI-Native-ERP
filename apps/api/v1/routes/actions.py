@@ -251,18 +251,65 @@ async def update_action(
     if "action_data" in payload:
         if not isinstance(payload["action_data"], dict):
             raise HTTPException(status_code=400, detail="action_data must be an object")
-        data = dict(payload["action_data"])
+        existing_data = dict(action.action_data or {})
+        incoming = dict(payload["action_data"])
+        if action.name == "create_purchase_order":
+            allowed_keys = {"vendor_id", "currency", "notes", "expected_date", "po_number", "lines"}
+            merged = dict(existing_data)
+            for k, v in incoming.items():
+                if k in allowed_keys:
+                    merged[k] = v
+            if not merged.get("vendor_id"):
+                raise HTTPException(status_code=422, detail="Purchase order requires vendor_id.")
+            raw_lines = merged.get("lines")
+            if not isinstance(raw_lines, list) or len(raw_lines) == 0:
+                raise HTTPException(status_code=422, detail="Purchase order requires at least one line item.")
+            existing_by_pid = {
+                str(l.get("product_id")): l for l in (existing_data.get("lines") or []) if isinstance(l, dict) and l.get("product_id")
+            }
+            norm_lines = []
+            for idx, ln in enumerate(raw_lines):
+                if not isinstance(ln, dict):
+                    raise HTTPException(status_code=422, detail=f"Line {idx + 1} must be an object.")
+                pid = ln.get("product_id") or (
+                    existing_data["lines"][idx].get("product_id")
+                    if isinstance(existing_data.get("lines"), list) and idx < len(existing_data["lines"])
+                    else None
+                )
+                if not pid:
+                    raise HTTPException(status_code=422, detail=f"Line {idx + 1} is missing product_id.")
+                base_ln = dict(existing_by_pid.get(str(pid), {}))
+                qty_raw = ln.get("quantity", base_ln.get("quantity"))
+                cost_raw = ln.get("unit_cost", ln.get("unit_price", base_ln.get("unit_cost", base_ln.get("unit_price"))))
+                if qty_raw is None or cost_raw is None:
+                    raise HTTPException(status_code=422, detail=f"Line {idx + 1} requires quantity and unit_cost.")
+                qty = float(qty_raw)
+                cost = float(cost_raw)
+                if qty <= 0 or cost <= 0:
+                    raise HTTPException(status_code=422, detail=f"Line {idx + 1} quantity and unit_cost must be positive.")
+                base_ln["product_id"] = str(pid)
+                base_ln["quantity"] = qty
+                base_ln["unit_cost"] = cost
+                norm_lines.append(base_ln)
+            merged["lines"] = norm_lines
+            data = merged
+        else:
+            merged = dict(existing_data)
+            merged.update(incoming)
+            data = merged
     elif "amount" in payload:
         if action.name in line_based:
             raise HTTPException(
                 status_code=422,
-                detail=f"Cannot set amount directly on '{action.name}'. Edit its lines (quantity/unit_price or debit/credit) via action_data.",
+                detail=f"Cannot set amount directly on '{action.name}'. Edit its lines (quantity/unit_cost or debit/credit) via action_data.",
             )
         data = dict(action.action_data or {})
         data["amount"] = str(payload["amount"]).replace("$", "").replace(",", "")
 
     if data is not None:
         amount = await evaluate_action_amount(db, current_user.org_id, action.name, data)
+        if action.name == "create_purchase_order" and amount <= 0:
+            raise HTTPException(status_code=422, detail="Purchase order total must be greater than zero.")
         data["amount"] = float(amount)
         action.action_data = data
         action.estimated_cost = float(amount)

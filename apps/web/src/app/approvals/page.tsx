@@ -129,7 +129,7 @@ export default function ApprovalsPage() {
         lines: editLines.map((l) => ({
           product_id: l.product_id,
           quantity: Number(l.quantity),
-          unit_price: Number(l.unit_price),
+          unit_cost: Number(l.unit_price),
         })),
       };
     } else {

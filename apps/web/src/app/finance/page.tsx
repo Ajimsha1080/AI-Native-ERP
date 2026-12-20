@@ -385,6 +385,15 @@ interface BankLine {
   match_type: string | null;
 }
 
+interface PaymentCandidate {
+  payment_id: string;
+  customer_name: string;
+  invoice_number: string;
+  payment_date: string | null;
+  amount: string;
+  currency: string;
+}
+
 function BankReconciliation() {
   const { canPerform } = useAuth();
   const canEdit = canPerform(["owner", "admin", "manager"]);
@@ -392,6 +401,9 @@ function BankReconciliation() {
   const { busy, notice, run } = useAction();
   const [importing, setImporting] = useState(false);
   const [matching, setMatching] = useState<BankLine | null>(null);
+  const candidates = useLoad<PaymentCandidate[]>(
+    matching ? `/api/v1/accounting/bank-statements/${matching.id}/candidates` : null
+  );
 
   const importCsv = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -463,11 +475,26 @@ function BankReconciliation() {
             <p className="text-sm text-dim">
               Matching {money(matching.amount, matching.currency)} on {formatDate(matching.statement_date)} ({matching.description}).
             </p>
-            <Labeled label="Payment ID" hint="Must match the exact amount and currency and not already be matched.">
-              <input name="payment_id" required placeholder="UUID of customer payment" style={inputStyle} />
-            </Labeled>
+            <Loaded state={candidates}>
+              {(list) =>
+                list.length === 0 ? (
+                  <p className="text-sm text-dim">No unmatched payments with the exact same amount and currency were found.</p>
+                ) : (
+                  <Labeled label="Select matching payment">
+                    <select name="payment_id" required style={inputStyle} defaultValue="">
+                      <option value="" disabled>Choose a payment...</option>
+                      {list.map((c) => (
+                        <option key={c.payment_id} value={c.payment_id}>
+                          {c.customer_name} · {c.invoice_number} · {formatDate(c.payment_date)} · {money(c.amount, c.currency)}
+                        </option>
+                      ))}
+                    </select>
+                  </Labeled>
+                )
+              }
+            </Loaded>
             <Notice notice={notice} />
-            <Button primary type="submit" disabled={busy}>Match</Button>
+            <Button primary type="submit" disabled={busy || !candidates.data?.length}>Match</Button>
           </form>
         </Modal>
       )}
@@ -533,12 +560,15 @@ function FxRates() {
 }
 
 interface BudgetVarianceRow {
+  id?: string;
   account_code: string;
   period: string;
   currency: string;
   budgeted: string;
   actual: string;
   variance: string;
+  invalid_period?: boolean;
+  warning?: string;
 }
 
 function Budgets() {
@@ -546,6 +576,7 @@ function Budgets() {
   const canEdit = canPerform(["owner", "admin", "manager"]);
   const state = useLoad<BudgetVarianceRow[]>("/api/v1/accounting/budgets/variance");
   const { busy, notice, run } = useAction();
+  const confirm = useConfirm();
   const [adding, setAdding] = useState(false);
 
   const save = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -553,6 +584,13 @@ function Budgets() {
     const vals = formValues(e.currentTarget);
     if (await run(() => apiClient.post("/api/v1/accounting/budgets", vals), "Budget line saved.")) {
       setAdding(false);
+      state.reload();
+    }
+  };
+  const removeBudget = async (r: BudgetVarianceRow) => {
+    if (!r.id) return;
+    const ok = await confirm({ title: `Delete budget ${r.account_code} (${r.period})?`, description: "This budget row will be removed.", confirmLabel: "Delete", danger: true });
+    if (ok && (await run(() => apiClient.delete(`/api/v1/accounting/budgets/${r.id}`), "Budget deleted."))) {
       state.reload();
     }
   };
@@ -565,16 +603,24 @@ function Budgets() {
           {(rows) => (
             <Table
               empty="No budgets defined yet."
-              head={["Account", "Period", "Currency", "Budget", "Actual", "Variance"]}
+              head={["Account", "Period", "Currency", "Budget", "Actual", "Variance", ...(canEdit ? ["Actions"] : [])]}
               rows={rows.map((r, i) => ({
-                key: `${r.account_code}-${r.period}-${r.currency}-${i}`,
+                key: r.id || `${r.account_code}-${r.period}-${r.currency}-${i}`,
                 cells: [
                   <span key="a" className="mono">{r.account_code}</span>,
-                  r.period,
+                  <span key="p">
+                    {r.period}
+                    {r.invalid_period && (
+                      <span className="text-xs" style={{ color: "var(--warning)", display: "block" }}>
+                        Invalid period
+                      </span>
+                    )}
+                  </span>,
                   r.currency,
                   money(r.budgeted, r.currency),
-                  money(r.actual, r.currency),
-                  money(r.variance, r.currency),
+                  r.invalid_period ? "—" : money(r.actual, r.currency),
+                  r.invalid_period ? "—" : money(r.variance, r.currency),
+                  ...(canEdit ? [r.id ? <Button key="del" small danger disabled={busy} onClick={() => removeBudget(r)}>Delete</Button> : "—"] : []),
                 ],
               }))}
             />
