@@ -134,6 +134,61 @@ resource "aws_iam_role" "ecs_task_role" {
   }
 }
 
+# Private encrypted S3 bucket for original document uploads (shared by api and worker)
+resource "aws_s3_bucket" "uploads" {
+  bucket = "${var.environment}-agentic-erp-uploads-${data.aws_caller_identity.current.account_id}"
+
+  tags = {
+    Name = "${var.environment}-agentic-erp-uploads"
+  }
+}
+
+data "aws_caller_identity" "current" {}
+
+resource "aws_s3_bucket_public_access_block" "uploads" {
+  bucket                  = aws_s3_bucket.uploads.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "uploads" {
+  bucket = aws_s3_bucket.uploads.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_task_s3_uploads" {
+  name = "${var.environment}-ecs-task-s3-uploads"
+  role = aws_iam_role.ecs_task_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Resource = "${aws_s3_bucket.uploads.arn}/tenants/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = aws_s3_bucket.uploads.arn
+        Condition = {
+          StringLike = {
+            "s3:prefix" = ["tenants/*"]
+          }
+        }
+      }
+    ]
+  })
+}
+
 # ------------------------------------------------------------------------------
 # 3. ECS TASK DEFINITIONS (Fargate)
 # ------------------------------------------------------------------------------
@@ -151,7 +206,10 @@ locals {
     { name = "CORS_ORIGINS", value = "https://${var.domain_name}" },
     { name = "SMTP_HOST", value = var.smtp_host },
     { name = "SMTP_PORT", value = tostring(var.smtp_port) },
-    { name = "EMAIL_FROM", value = var.email_from }
+    { name = "EMAIL_FROM", value = var.email_from },
+    { name = "STORAGE_TYPE", value = "s3" },
+    { name = "S3_BUCKET", value = aws_s3_bucket.uploads.bucket },
+    { name = "S3_REGION", value = var.aws_region }
   ]
   backend_secrets = [
     for key in [

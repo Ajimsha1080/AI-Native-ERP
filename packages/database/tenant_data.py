@@ -92,8 +92,10 @@ async def _purge_tenant_artifacts(organization_id: UUID) -> None:
     from packages.agents.memory import MemoryManager
     from packages.config import get_settings
     from packages.rag.tenant_index import tenant_index
+    from packages.storage import object_store
 
     settings = get_settings()
+    object_store.delete_tenant_prefix(organization_id)
     org_upload_dir = Path(settings.upload_dir) / str(organization_id)
     if org_upload_dir.exists():
         shutil.rmtree(org_upload_dir, ignore_errors=True)

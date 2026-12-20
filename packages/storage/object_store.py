@@ -29,6 +29,21 @@ def _use_s3() -> bool:
     return bool(settings.s3_bucket and settings.s3_bucket.strip()) or settings.storage_type.lower() == "s3"
 
 
+def validate_storage_configuration() -> None:
+    """Fail fast at startup if S3 storage is required but S3_BUCKET or boto3 is missing."""
+    if settings.is_production or settings.storage_type.lower() == "s3":
+        if not (settings.s3_bucket and settings.s3_bucket.strip()):
+            raise RuntimeError(
+                "FATAL STORAGE CONFIGURATION: 'S3_BUCKET' is required in production or when STORAGE_TYPE=s3."
+            )
+        try:
+            import boto3  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "FATAL STORAGE CONFIGURATION: 'boto3' package is required for S3 storage."
+            ) from exc
+
+
 def _s3_client():
     import boto3
 
