@@ -18,6 +18,8 @@ function AICommandCenterContent() {
   const [error, setError] = useState<string | null>(null);
   const [contextAgent, setContextAgent] = useState(contextParam || "Auto");
   const [isVoiceStudioOpen, setIsVoiceStudioOpen] = useState(false);
+  const [showLeftDrawer, setShowLeftDrawer] = useState(false);
+  const [showRightDrawer, setShowRightDrawer] = useState(false);
   const [playingIdx, setPlayingIdx] = useState<number | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -143,11 +145,12 @@ function AICommandCenterContent() {
   };
 
   return (
-    <main className="main" style={{ display: 'flex', flexDirection: 'row', gap: '0', height: '100vh', overflow: 'hidden' }}>
+    <main className="main home-layout">
       
       {/* Left Column: Conversation History */}
-      <div style={{ width: '260px', background: 'var(--surface)', borderRight: '1px solid var(--border)', display: 'flex', flexDirection: 'column', height: '100%', overflowY: 'auto', padding: '24px' }}>
-        <button onClick={() => { setMessages([]); setQuery(""); }} className="btn btn-secondary" style={{ width: '100%', justifyContent: 'flex-start', marginBottom: '24px', background: 'var(--bg)' }}>
+      <div className={`home-side-panel home-side-left ${showLeftDrawer ? "open" : ""}`}>
+        <button type="button" className="btn btn-secondary text-xs home-mobile-close" onClick={() => setShowLeftDrawer(false)} style={{ marginBottom: "12px", alignSelf: "flex-end" }}>Close</button>
+        <button onClick={() => { setMessages([]); setQuery(""); setShowLeftDrawer(false); }} className="btn btn-secondary" style={{ width: '100%', justifyContent: 'flex-start', marginBottom: '24px', background: 'var(--bg)' }}>
           <span style={{ marginRight: '8px' }}>+</span> New Conversation
         </button>
 
@@ -160,9 +163,13 @@ function AICommandCenterContent() {
       </div>
 
       {/* Center Column: Command Center */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', height: '100%' }}>
-        <div className="topbar" style={{ padding: '24px 32px', borderBottom: 'none' }}>
+      <div className="home-center">
+        <div className="topbar" style={{ padding: '12px 24px', borderBottom: 'none', flexWrap: 'wrap', gap: '8px', height: 'auto', minHeight: '48px' }}>
           <div className="breadcrumb">AI Command Center</div>
+          <div className="home-mobile-toggles">
+            <button type="button" className="btn btn-secondary text-xs" onClick={() => { setShowLeftDrawer((v) => !v); setShowRightDrawer(false); }}>Conversations</button>
+            <button type="button" className="btn btn-secondary text-xs" onClick={() => { setShowRightDrawer((v) => !v); setShowLeftDrawer(false); }}>Insights</button>
+          </div>
         </div>
 
         <div className="content" style={{ flex: 1, overflowY: 'auto', padding: '0 32px 24px 32px', display: 'flex', flexDirection: 'column' }}>
@@ -454,7 +461,8 @@ function AICommandCenterContent() {
       </div>
 
       {/* Right Column: Operational Widgets */}
-      <div style={{ width: '320px', background: 'var(--surface)', borderLeft: '1px solid var(--border)', display: 'flex', flexDirection: 'column', height: '100%', overflowY: 'auto', padding: '24px' }}>
+      <div className={`home-side-panel home-side-right ${showRightDrawer ? "open" : ""}`}>
+        <button type="button" className="btn btn-secondary text-xs home-mobile-close" onClick={() => setShowRightDrawer(false)} style={{ marginBottom: "12px", alignSelf: "flex-end" }}>Close</button>
         <h2 className="text-sm font-semibold mb-4 text-faint uppercase">AI Insights</h2>
         {homeData?.insights ? homeData.insights.map((ins: any, i: number) => (
           <div key={i} style={{ background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '8px', padding: '12px', marginBottom: '12px' }}>
