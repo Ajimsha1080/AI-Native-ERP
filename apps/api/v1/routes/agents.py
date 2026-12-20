@@ -388,8 +388,8 @@ async def execute_agent(
     org_id = current_user.organization_id
     est_tokens = PlanLimitEnforcer.estimate_reservation_tokens(
         execution_data.prompt,
-        max_output_tokens=agent.model_max_tokens or 1024,
-        max_rounds=min(agent.max_execution_steps or 3, 5),
+        max_output_tokens=min(agent.model_max_tokens or 1024, 1024),
+        max_rounds=min(agent.max_execution_steps or 1, 2),
     )
     reservation_id = await PlanLimitEnforcer.reserve_tokens(
         db,
