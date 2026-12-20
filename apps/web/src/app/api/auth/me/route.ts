@@ -19,9 +19,16 @@ export async function GET(req: NextRequest) {
     });
 
     if (!res.ok) {
+      // Pass 429 and 5xx through unchanged; only treat a real 401 as unauthenticated.
+      if (res.status === 429 || res.status >= 500) {
+        return NextResponse.json(
+          { error: res.status === 429 ? "Rate limit exceeded. Retrying..." : "Temporary server error." },
+          { status: res.status }
+        );
+      }
       return NextResponse.json(
         { authenticated: false, user: null },
-        { status: 401 }
+        { status: res.status === 401 ? 401 : res.status }
       );
     }
 
@@ -40,9 +47,10 @@ export async function GET(req: NextRequest) {
       });
     }
     return response;
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "Failed to fetch user session";
     return NextResponse.json(
-      { authenticated: false, user: null, error: err.message || "Failed to fetch user session" },
+      { authenticated: false, user: null, error: msg },
       { status: 500 }
     );
   }

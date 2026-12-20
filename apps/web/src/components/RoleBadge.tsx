@@ -5,7 +5,8 @@ import { useAuth } from "../lib/auth-context";
 
 export function RoleBadge({ role: propRole, customRole }: { role?: string; customRole?: string }) {
   const { user } = useAuth();
-  const role = propRole || customRole || user?.role || "viewer";
+  const role = propRole || customRole || user?.role;
+  if (!role) return null;
 
   const getRoleStyle = (r: string) => {
     switch (r.toLowerCase()) {
