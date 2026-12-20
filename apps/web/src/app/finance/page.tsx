@@ -44,19 +44,31 @@ interface Line {
   amount: string;
 }
 
-const TABS = { invoices: "Invoices", reports: "Financial statements", ledger: "General ledger" } as const;
+const TABS = {
+  invoices: "Invoices",
+  reports: "Financial statements",
+  ledger: "General ledger",
+  bank: "Bank reconciliation",
+  fx: "FX rates",
+  budgets: "Budgets",
+  assets: "Fixed assets",
+} as const;
 type Tab = keyof typeof TABS;
 
 export default function FinancePage() {
   const [tab, setTab] = useState<Tab>("invoices");
   return (
     <Page title="Finance" subtitle="Invoices, ledger and statements">
-      <div style={{ display: "flex", gap: "8px" }}>
+      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
         {(Object.keys(TABS) as Tab[]).map((key) => <Button key={key} primary={tab === key} onClick={() => setTab(key)}>{TABS[key]}</Button>)}
       </div>
       {tab === "invoices" && <Invoices />}
       {tab === "reports" && <Reports />}
       {tab === "ledger" && <Ledger />}
+      {tab === "bank" && <BankReconciliation />}
+      {tab === "fx" && <FxRates />}
+      {tab === "budgets" && <Budgets />}
+      {tab === "assets" && <FixedAssets />}
     </Page>
   );
 }
@@ -353,6 +365,297 @@ function Ledger() {
             <Notice notice={notice} />
             <Button primary type="submit" disabled={busy}>Save</Button>
           </form>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+interface BankLine {
+  id: string;
+  statement_date: string;
+  description: string;
+  amount: string;
+  currency: string;
+  reference: string | null;
+  matched_payment_id: string | null;
+  match_type: string | null;
+}
+
+function BankReconciliation() {
+  const { canPerform } = useAuth();
+  const canEdit = canPerform(["owner", "admin", "manager"]);
+  const state = useLoad<BankLine[]>("/api/v1/accounting/bank-statements");
+  const { busy, notice, run } = useAction();
+  const [importing, setImporting] = useState(false);
+
+  const importCsv = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const vals = formValues(e.currentTarget);
+    if (await run(() => apiClient.post("/api/v1/accounting/bank-statements/import", { csv_content: vals.csv_content, auto_match: true }), "Bank statement imported.")) {
+      setImporting(false);
+      state.reload();
+    }
+  };
+  const undo = async (id: string) => {
+    if (await run(() => apiClient.post(`/api/v1/accounting/bank-statements/${id}/undo`), "Match removed.")) state.reload();
+  };
+
+  return (
+    <>
+      <Notice notice={notice} />
+      <Panel title="Bank Statement Lines" actions={canEdit && <Button primary onClick={() => setImporting(true)}>Import CSV</Button>}>
+        <Loaded state={state}>
+          {(rows) => (
+            <Table
+              empty="No bank statement lines imported yet."
+              head={["Date", "Description", "Reference", "Amount", "Match", ...(canEdit ? ["Actions"] : [])]}
+              rows={rows.map((r) => ({
+                key: r.id,
+                cells: [
+                  formatDate(r.statement_date),
+                  r.description,
+                  r.reference || "—",
+                  money(r.amount, r.currency),
+                  r.matched_payment_id ? <Status key="m" value={r.match_type || "matched"} /> : <span key="u" className="text-dim">Unmatched</span>,
+                  ...(canEdit ? [r.matched_payment_id ? <Button key="undo" small disabled={busy} onClick={() => undo(r.id)}>Undo</Button> : "—"] : []),
+                ],
+              }))}
+            />
+          )}
+        </Loaded>
+      </Panel>
+      {importing && (
+        <Modal title="Import Bank Statement CSV" onClose={() => setImporting(false)}>
+          <form onSubmit={importCsv} style={formStyle}>
+            <Labeled label="CSV Content" hint="Columns: date,description,amount,currency,reference (negative amounts are money out)">
+              <textarea name="csv_content" required rows={6} placeholder="2026-01-15,Acme Invoice Payment,500.00,USD,INV-1001" style={{ ...inputStyle, fontFamily: "monospace" }} />
+            </Labeled>
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Import & Auto-Match</Button>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+interface FxRateRow {
+  id: string;
+  rate_date: string;
+  from_currency: string;
+  to_currency: string;
+  rate: string;
+}
+
+function FxRates() {
+  const { canPerform } = useAuth();
+  const canEdit = canPerform(["owner", "admin", "manager"]);
+  const state = useLoad<FxRateRow[]>("/api/v1/accounting/fx-rates");
+  const { busy, notice, run } = useAction();
+  const [adding, setAdding] = useState(false);
+
+  const save = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const vals = formValues(e.currentTarget);
+    if (await run(() => apiClient.post("/api/v1/accounting/fx-rates", vals), "FX rate saved.")) {
+      setAdding(false);
+      state.reload();
+    }
+  };
+
+  return (
+    <>
+      <Notice notice={notice} />
+      <Panel title="Daily Exchange Rates" actions={canEdit && <Button primary onClick={() => setAdding(true)}>Add rate</Button>}>
+        <Loaded state={state}>
+          {(rows) => (
+            <Table
+              empty="No exchange rates recorded yet."
+              head={["Date", "From", "To", "Rate"]}
+              rows={rows.map((r) => ({
+                key: r.id,
+                cells: [formatDate(r.rate_date), r.from_currency, r.to_currency, r.rate],
+              }))}
+            />
+          )}
+        </Loaded>
+      </Panel>
+      {adding && (
+        <Modal title="Add Exchange Rate" onClose={() => setAdding(false)}>
+          <form onSubmit={save} style={formStyle}>
+            <Labeled label="Date"><input name="rate_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+            <Labeled label="From currency"><input name="from_currency" required maxLength={3} placeholder="EUR" style={inputStyle} /></Labeled>
+            <Labeled label="To currency"><input name="to_currency" required maxLength={3} placeholder="USD" style={inputStyle} /></Labeled>
+            <Labeled label="Rate"><input name="rate" type="number" step="0.000001" min="0.000001" required style={inputStyle} /></Labeled>
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Save</Button>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+interface BudgetVarianceRow {
+  account_code: string;
+  period: string;
+  currency: string;
+  budget: string;
+  actual: string;
+  variance: string;
+}
+
+function Budgets() {
+  const { canPerform } = useAuth();
+  const canEdit = canPerform(["owner", "admin", "manager"]);
+  const state = useLoad<BudgetVarianceRow[]>("/api/v1/accounting/budgets/variance");
+  const { busy, notice, run } = useAction();
+  const [adding, setAdding] = useState(false);
+
+  const save = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const vals = formValues(e.currentTarget);
+    if (await run(() => apiClient.post("/api/v1/accounting/budgets", vals), "Budget line saved.")) {
+      setAdding(false);
+      state.reload();
+    }
+  };
+
+  return (
+    <>
+      <Notice notice={notice} />
+      <Panel title="Budgets vs Actuals" actions={canEdit && <Button primary onClick={() => setAdding(true)}>Add budget</Button>}>
+        <Loaded state={state}>
+          {(rows) => (
+            <Table
+              empty="No budgets defined yet."
+              head={["Account", "Period", "Currency", "Budget", "Actual", "Variance"]}
+              rows={rows.map((r, i) => ({
+                key: `${r.account_code}-${r.period}-${r.currency}-${i}`,
+                cells: [
+                  <span key="a" className="mono">{r.account_code}</span>,
+                  r.period,
+                  r.currency,
+                  money(r.budget, r.currency),
+                  money(r.actual, r.currency),
+                  money(r.variance, r.currency),
+                ],
+              }))}
+            />
+          )}
+        </Loaded>
+      </Panel>
+      {adding && (
+        <Modal title="Set Budget" onClose={() => setAdding(false)}>
+          <form onSubmit={save} style={formStyle}>
+            <Labeled label="Account code"><input name="account_code" required placeholder="5000" style={inputStyle} /></Labeled>
+            <Labeled label="Period"><input name="period" required placeholder="2026-Q1" style={inputStyle} /></Labeled>
+            <Labeled label="Currency"><input name="currency" required maxLength={3} defaultValue="USD" style={inputStyle} /></Labeled>
+            <Labeled label="Amount"><input name="amount" type="number" step="0.01" min="0" required style={inputStyle} /></Labeled>
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Save</Button>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+interface FixedAssetRow {
+  id: string;
+  name: string;
+  purchase_date: string;
+  cost: string;
+  salvage_value: string;
+  useful_life_months: number;
+  currency: string;
+}
+
+interface DepreciationRow {
+  month: number;
+  date: string;
+  depreciation: string;
+  accumulated: string;
+  book_value: string;
+}
+
+function FixedAssets() {
+  const { canPerform } = useAuth();
+  const canEdit = canPerform(["owner", "admin", "manager"]);
+  const state = useLoad<FixedAssetRow[]>("/api/v1/accounting/fixed-assets");
+  const { busy, notice, run } = useAction();
+  const [adding, setAdding] = useState(false);
+  const [scheduleFor, setScheduleFor] = useState<FixedAssetRow | null>(null);
+  const schedule = useLoad<{ schedule: DepreciationRow[] }>(scheduleFor ? `/api/v1/accounting/fixed-assets/${scheduleFor.id}/schedule` : null);
+
+  const save = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const vals = formValues(e.currentTarget);
+    if (await run(() => apiClient.post("/api/v1/accounting/fixed-assets", vals), "Fixed asset created.")) {
+      setAdding(false);
+      state.reload();
+    }
+  };
+
+  return (
+    <>
+      <Notice notice={notice} />
+      <Panel title="Fixed Assets" actions={canEdit && <Button primary onClick={() => setAdding(true)}>New asset</Button>}>
+        <Loaded state={state}>
+          {(rows) => (
+            <Table
+              empty="No fixed assets recorded yet."
+              head={["Name", "Purchased", "Cost", "Salvage", "Life (months)", "Schedule"]}
+              rows={rows.map((r) => ({
+                key: r.id,
+                cells: [
+                  r.name,
+                  formatDate(r.purchase_date),
+                  money(r.cost, r.currency),
+                  money(r.salvage_value, r.currency),
+                  r.useful_life_months,
+                  <Button key="s" small onClick={() => setScheduleFor(r)}>View schedule</Button>,
+                ],
+              }))}
+            />
+          )}
+        </Loaded>
+      </Panel>
+      {adding && (
+        <Modal title="New Fixed Asset" onClose={() => setAdding(false)}>
+          <form onSubmit={save} style={formStyle}>
+            <Labeled label="Name"><input name="name" required placeholder="Delivery Van" style={inputStyle} /></Labeled>
+            <Labeled label="Purchase date"><input name="purchase_date" type="date" required defaultValue={today()} style={inputStyle} /></Labeled>
+            <Labeled label="Cost"><input name="cost" type="number" step="0.01" min="0" required style={inputStyle} /></Labeled>
+            <Labeled label="Salvage value"><input name="salvage_value" type="number" step="0.01" min="0" defaultValue="0" style={inputStyle} /></Labeled>
+            <Labeled label="Useful life (months)"><input name="useful_life_months" type="number" min="1" max="600" defaultValue="60" required style={inputStyle} /></Labeled>
+            <Labeled label="Currency"><input name="currency" required maxLength={3} defaultValue="USD" style={inputStyle} /></Labeled>
+            <Notice notice={notice} />
+            <Button primary type="submit" disabled={busy}>Save</Button>
+          </form>
+        </Modal>
+      )}
+      {scheduleFor && (
+        <Modal title={`Depreciation Schedule — ${scheduleFor.name}`} onClose={() => setScheduleFor(null)}>
+          <Loaded state={schedule}>
+            {(res) => (
+              <Table
+                empty="No schedule entries."
+                head={["Month", "Date", "Depreciation", "Accumulated", "Book Value"]}
+                rows={(res.schedule || []).map((d) => ({
+                  key: String(d.month),
+                  cells: [
+                    d.month,
+                    d.date,
+                    money(d.depreciation, scheduleFor.currency),
+                    money(d.accumulated, scheduleFor.currency),
+                    money(d.book_value, scheduleFor.currency),
+                  ],
+                }))}
+              />
+            )}
+          </Loaded>
         </Modal>
       )}
     </>

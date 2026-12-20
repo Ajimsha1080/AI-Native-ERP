@@ -74,7 +74,7 @@ This document records the current known technical limitations, architectural con
 
 ## 6. Domain Modules Pending UI Wiring
 
-- **Bank reconciliation** (`packages/erp/bank_reconciliation.py`), **currency conversion & realised FX** (`packages/erp/fx.py`), and **budgets vs actuals / fixed asset straight-line depreciation** (`packages/erp/budgets_assets.py`) have tenant-isolated PostgreSQL tables (with RLS), REST API routes under `/api/v1/accounting/`, and cross-tenant integration tests. Dedicated Next.js UI pages have not yet been added.
+- **Bank reconciliation** (`packages/erp/bank_reconciliation.py`), **currency conversion & realised FX** (`packages/erp/fx.py`), and **budgets vs actuals / fixed asset straight-line depreciation** (`packages/erp/budgets_assets.py`) have tenant-isolated PostgreSQL tables (with RLS), REST API routes under `/api/v1/accounting/`, cross-tenant integration tests, and tabs on the `/finance` page. Automated journal entry postings for depreciation and realised FX gains/losses are not yet implemented.
 
 ---
 
