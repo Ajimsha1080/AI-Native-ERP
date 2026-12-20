@@ -534,24 +534,46 @@ async def get_sales_data(
     """Live Sales & CRM metrics computed from canonical tenant data."""
     org_id = current_user.org_id
 
+    from packages.database.models.erp.sales import SalesOrderLine
+
     stmt_so = (
         select(SalesOrder, Customer)
         .outerjoin(Customer, SalesOrder.customer_id == Customer.id)
-        .where(SalesOrder.organization_id == org_id, SalesOrder.is_deleted == False)
+        .where(SalesOrder.organization_id == org_id, SalesOrder.is_deleted == False)  # noqa: E712
         .order_by(desc(SalesOrder.order_date))
         .limit(50)
     )
     rows = (await db.execute(stmt_so)).all()
 
-    pipeline_val = sum(float(so.total_amount or 0) for so, _ in rows if so.status in [OrderStatus.DRAFT, OrderStatus.CONFIRMED, "draft", "confirmed"])
+    so_ids = [so.id for so, _ in rows]
+    totals_by_so: Dict[Any, float] = {}
+    if so_ids:
+        tot_rows = (
+            await db.execute(
+                select(
+                    SalesOrderLine.order_id,
+                    func.coalesce(func.sum(SalesOrderLine.line_total), 0),
+                )
+                .where(SalesOrderLine.order_id.in_(so_ids))
+                .group_by(SalesOrderLine.order_id)
+            )
+        ).all()
+        totals_by_so = {sid: float(val or 0) for sid, val in tot_rows}
+
+    pipeline_val = sum(
+        totals_by_so.get(so.id, 0.0)
+        for so, _ in rows
+        if so.status in [OrderStatus.DRAFT, OrderStatus.CONFIRMED, "draft", "confirmed"]
+    )
     active_deals = len(rows)
 
     opportunities = []
     for so, cust in rows[:20]:
         status_val = so.status.value if hasattr(so.status, 'value') else str(so.status)
+        so_total = totals_by_so.get(so.id, 0.0)
         opportunities.append({
             "account": cust.name if cust else f"Account {str(so.customer_id)[:8]}",
-            "value": f"${float(so.total_amount or 0):,.2f}",
+            "value": f"${so_total:,.2f}",
             "stage": status_val.title(),
         })
 
