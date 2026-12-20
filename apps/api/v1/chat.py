@@ -116,6 +116,10 @@ async def chat_with_agent(
             detail="AI Service Unavailable: No valid LLM or embedding provider credentials configured on server."
         )
 
+    # Release the open DB connection/transaction before calling the LLM and
+    # before record_agent_run() opens its own session (prevents lock/pool exhaustion).
+    await db.commit()
+
     # -------------------------------------------------------------------------
     # LAYER 2 - 6: Dispatch across 4-Way Router & Hybrid RAG Engine
     # -------------------------------------------------------------------------
