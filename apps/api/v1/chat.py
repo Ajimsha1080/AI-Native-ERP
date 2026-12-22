@@ -43,14 +43,16 @@ class ChatRequest(BaseModel):
     scope: Optional[str] = None
 
 
-async def _conversation(db: TenantDB, user: CurrentUser, session_id: str, limit: int) -> List[AgentRun]:
+async def _conversation(
+    db: TenantDB, user: CurrentUser, session_id: str, limit: int, graph_name: str = "chat"
+) -> List[AgentRun]:
     """The last completed turns of this user's conversation, oldest first."""
     runs = await db.execute(
         select(AgentRun)
         .where(
             AgentRun.organization_id == user.org_id,
             AgentRun.user_id == user.user_id,
-            AgentRun.graph_name == "chat",
+            AgentRun.graph_name == graph_name,
             AgentRun.session_id == session_id,
             AgentRun.response.is_not(None),
         )

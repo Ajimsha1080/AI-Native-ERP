@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { apiClient, getCsrfToken } from "@/lib/api-client";
+import { Icon } from "./Icon";
 
 interface AmbientVoiceStudioProps {
   isOpen: boolean;
@@ -399,26 +400,13 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
                 animation: "pulse 1.8s infinite"
               }}
             />
-            <span style={{ color: "#F1F5F9", fontWeight: 600 }}>Ambient Neural Copilot</span>
+            <span style={{ color: "#F1F5F9", fontWeight: 600 }}>Voice mode</span>
             <span style={{ color: "rgba(255,255,255,0.3)", fontSize: "11px" }}>|</span>
             <span style={{ color: "rgba(255,255,255,0.6)", fontSize: "11px", fontFamily: "'JetBrains Mono', monospace" }}>
               {voiceState === "speaking" ? "Active Speech" : voiceState === "listening" ? "Listening" : voiceState === "thinking" ? "Reasoning" : "Ready"}
             </span>
           </div>
 
-          <div 
-            style={{
-              padding: "4px 8px",
-              borderRadius: "14px",
-              background: "rgba(255, 255, 255, 0.04)",
-              border: "1px solid rgba(255, 255, 255, 0.06)",
-              fontSize: "10px",
-              color: "rgba(255, 255, 255, 0.5)",
-              fontFamily: "'JetBrains Mono', monospace"
-            }}
-          >
-            48kHz HD
-          </div>
         </div>
 
         {/* Right Controls: Model Voice Dropdown, Hands-Free Toggle, Close */}
@@ -443,7 +431,7 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
             >
               {availableVoices.map((v) => (
                 <option key={v.id} value={v.id} style={{ background: "#0F111A", color: "#F8FAFC" }}>
-                  {v.flag} {v.name} ({v.desc})
+                  {v.name} · {v.desc}
                 </option>
               ))}
             </select>
@@ -471,8 +459,8 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
             }}
             title="Continuous hands-free conversation with auto-turn taking"
           >
-            <span style={{ fontSize: "12px" }}>{isHandsFree ? "⚡" : "⏸️"}</span>
-            <span>Hands-Free {isHandsFree ? "ON" : "OFF"}</span>
+            <Icon name={isHandsFree ? "zap" : "stop"} size={13} />
+            <span>Hands-free {isHandsFree ? "on" : "off"}</span>
           </button>
 
           {/* Close Button */}
@@ -492,8 +480,9 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
               transition: "all 0.2s"
             }}
             title="Close voice mode (Esc)"
+            aria-label="Close voice mode"
           >
-            ✕
+            <Icon name="x" size={16} />
           </button>
         </div>
       </header>
@@ -617,7 +606,7 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
                 transition: "transform 0.3s ease"
               }}
             >
-              {voiceState === "listening" ? "🎙️" : voiceState === "speaking" ? "🔊" : voiceState === "thinking" ? "✦" : "✨"}
+              <span style={{ color: "#FFFFFF", display: "inline-flex" }}><Icon name={voiceState === "listening" ? "wave" : voiceState === "speaking" ? "volume" : "sparkles"} size={34} strokeWidth={1.6} /></span>
             </div>
           </div>
         </div>
@@ -836,7 +825,7 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
               : "0 4px 14px rgba(99, 102, 241, 0.4)"
           }}
         >
-          <span>{voiceState === "listening" ? "⏹ Stop" : "🎙️ Speak"}</span>
+          <Icon name={voiceState === "listening" ? "stop" : "wave"} size={14} /><span>{voiceState === "listening" ? "Stop" : "Speak"}</span>
         </button>
 
         {/* Keyboard Toggle */}
@@ -857,7 +846,7 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
           }}
           title="Type query instead of speaking"
         >
-          <span>⌨️</span>
+          <Icon name="list" size={14} />
           <span>Type</span>
         </button>
 
@@ -879,8 +868,8 @@ export function AmbientVoiceStudio({ isOpen, onClose, onTranscriptSubmitted }: A
           }}
           title={isMuted ? "Audio speech is muted" : "Audio speech is active"}
         >
-          <span>{isMuted ? "🔇" : "🔊"}</span>
-          <span>{isMuted ? "Muted" : "Audio ON"}</span>
+          <Icon name="volume" size={14} />
+          <span>{isMuted ? "Muted" : "Sound on"}</span>
         </button>
 
         <div style={{ width: "1px", height: "18px", background: "rgba(255, 255, 255, 0.1)" }} />

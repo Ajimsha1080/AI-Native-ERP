@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, func, desc, and_, or_
 from typing import Dict, Any, Optional
 import json
@@ -817,9 +817,60 @@ async def get_activity_data(
     return {"activities": activities}
 
 
+# Business areas a person can point the command center at
+COMMAND_FOCUS_AREAS = ("Finance", "Inventory", "Procurement", "Sales", "Operations", "HR", "Analytics", "Compliance")
+COMMAND_GRAPH = "erp_assistant"
+
+
 class CommandRequest(BaseModel):
     query: Optional[str] = None
     command: Optional[str] = None
+    # Continues an earlier conversation; earlier turns are read from this user's stored runs, never from the client
+    session_id: Optional[str] = Field(None, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    focus: Optional[str] = Field(None, max_length=40)
+
+
+@router.get("/conversations")
+async def list_conversations(current_user: CurrentUser, db: TenantDB, limit: int = Query(20, ge=1, le=50)):
+    """The caller's recent command-center conversations, newest first."""
+    rows = await db.execute(
+        select(AgentRun.session_id, AgentRun.prompt, AgentRun.created_at)
+        .where(
+            AgentRun.organization_id == current_user.org_id,
+            AgentRun.user_id == current_user.user_id,
+            AgentRun.graph_name == COMMAND_GRAPH,
+            AgentRun.session_id.is_not(None),
+            AgentRun.response.is_not(None),
+        )
+        .order_by(AgentRun.created_at.desc())
+        .limit(500)
+    )
+    sessions: Dict[str, Dict[str, Any]] = {}
+    for session_id, prompt, created_at in rows.all():
+        entry = sessions.setdefault(session_id, {"session_id": session_id, "updated_at": created_at, "turns": 0})
+        entry["title"] = prompt[:120]  # rows run newest first, so this ends on the first question
+        entry["turns"] += 1
+    items = list(sessions.values())[:limit]
+    for item in items:
+        item["updated_at"] = item["updated_at"].isoformat() if item["updated_at"] else None
+    return {"conversations": items}
+
+
+@router.get("/conversations/{session_id}")
+async def get_conversation(session_id: str, current_user: CurrentUser, db: TenantDB):
+    """Messages of one of the caller's own command-center conversations, oldest first."""
+    if len(session_id) > 100:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
+    from apps.api.v1.chat import _conversation
+
+    runs = await _conversation(db, current_user, session_id, 50, graph_name=COMMAND_GRAPH)
+    if not runs:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
+    messages = []
+    for run in runs:
+        messages.append({"role": "user", "content": run.prompt})
+        messages.append({"role": "assistant", "content": guardrails.sanitize_output(run.response or "")})
+    return {"session_id": session_id, "messages": messages}
 
 
 @router.get("/command/stream")
@@ -934,7 +985,18 @@ async def run_command(
             detail="AI Gateway Unavailable: No valid LLM provider credentials configured on server."
         )
 
-    # 3. Let the assistant answer with the ERP tools
+    # 3. Earlier turns of this conversation, read from the caller's own stored runs
+    history = []
+    if req.session_id:
+        from apps.api.v1.chat import HISTORY_MESSAGES, _conversation
+
+        for run in await _conversation(db, current_user, req.session_id, HISTORY_MESSAGES // 2, graph_name=COMMAND_GRAPH):
+            history += [{"role": "user", "content": run.prompt}, {"role": "assistant", "content": run.response}]
+    focus = req.focus if req.focus in COMMAND_FOCUS_AREAS else None
+    # Release DB connection before waiting on the AI model
+    await db.commit()
+
+    # 4. Let the assistant answer with the ERP tools
     from packages.agents.base import AgentUnavailableError
     from packages.agents.graph.graph import run_erp_agent
 
@@ -944,11 +1006,15 @@ async def run_command(
             user_id=current_user.user_id,
             user_role=current_user.role,
             prompt=sanitized_query,
+            session_id=req.session_id,
             readable_departments=current_user.readable_departments,
+            history=history or None,
+            focus=focus,
         )
     except AgentUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    response_content = result["response"]
+    # Apply the output safety filter, as the streamed command does
+    response_content = guardrails.sanitize_output(str(result["response"] or ""))
     agent_name = (result["routed_to"] or "ERP Assistant").replace("_", " ").title()
     calls = result["tool_calls"]
     used = sorted({call["tool"].replace("_", " ") for call in calls if call["status"] == "success"})

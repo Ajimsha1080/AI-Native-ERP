@@ -250,6 +250,15 @@ class Settings(BaseSettings):
                     "FATAL SECURITY CONFIGURATION: 'show_errors_in_browser' must be False in production/staging environments!"
                 )
         if env in ("production", "prod"):
+            # Without its own key, stored credentials are encrypted with SECRET_KEY and are lost when that is rotated
+            if not self.encryption_key or self.encryption_key == self.secret_key:
+                raise ValueError(
+                    "FATAL SECURITY CONFIGURATION: 'encryption_key' must be set, and differ from 'secret_key', in production!"
+                )
+            if ":app_pass@" in self.database_url:
+                raise ValueError(
+                    "FATAL SECURITY CONFIGURATION: 'database_url' uses the default development password in production!"
+                )
             if not self.frontend_url.startswith("https://") and "localhost" not in self.frontend_url:
                 raise ValueError("FATAL CONFIGURATION: 'frontend_url' must use https:// in production.")
         return self

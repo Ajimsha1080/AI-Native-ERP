@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, formStyle, formatDate, inputStyle, useAction, useLoad } from "@/components/ui";
+import { Button, Labeled, TabBar, Loaded, Modal, Notice, Page, Panel, Status, Table, formStyle, formatDate, inputStyle, useAction, useLoad } from "@/components/ui";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
 import { useConfirm } from "@/components/ds/ConfirmDialog";
@@ -32,11 +32,7 @@ export default function SettingsPage() {
   const [tab, setTab] = useState<Tab>("workspace");
   return (
     <Page title="Settings" subtitle="Workspace, members and sign-in security">
-      <div style={{ display: "flex", gap: "8px" }}>
-        {(Object.keys(TABS) as Tab[]).map((key) => (
-          <Button key={key} primary={tab === key} onClick={() => setTab(key)}>{TABS[key]}</Button>
-        ))}
-      </div>
+      <TabBar tabs={TABS} active={tab} onChange={setTab} label="Settings sections" />
       {tab === "workspace" && <Workspace />}
       {tab === "team" && <Team />}
       {tab === "security" && <Security />}

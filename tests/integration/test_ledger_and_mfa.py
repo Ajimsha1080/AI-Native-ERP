@@ -72,7 +72,7 @@ async def test_buying_and_selling_reaches_the_ledger(client):
     assert (await send(client, "POST", f"{path}/approve", headers))["status"] == "sent"
     await send(client, "POST", f"{path}/approve", headers, 422)
     await send(client, "POST", f"{path}/receipts", headers, 201, **receipt)
-    assert await balances(client, headers) == {"Inventory": 40, "Accounts payable": -40}
+    assert await balances(client, headers) == {"Inventory": 40, "Goods received not invoiced": -40}
 
     sale = await send(client, "POST", "/sales/orders", headers, 201, customer_id=customer, order_number="SO-1",
                       order_date=TODAY, lines=[{"product_id": product, "quantity": 3, "unit_price": 10}])
@@ -97,7 +97,7 @@ async def test_buying_and_selling_reaches_the_ledger(client):
     await send(client, "POST", f"/sales/invoices/{bill['id']}/void", headers, 422)  # has a payment
     await send(client, "POST", "/sales/payments", headers, 201, amount="30.70", **payment)
     assert await balances(client, headers) == {
-        "Cash and bank": Decimal("35.70"), "Accounts receivable": 0, "Inventory": 28, "Accounts payable": -40,
+        "Cash and bank": Decimal("35.70"), "Accounts receivable": 0, "Inventory": 28, "Goods received not invoiced": -40,
         "Sales tax payable": Decimal("-5.70"), "Sales revenue": -30, "Cost of goods sold": 12,
     }
     income = (await send(client, "GET", "/accounting/income-statement", headers))[0]

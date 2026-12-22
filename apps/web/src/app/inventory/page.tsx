@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { Button, Kpis, Labeled, Loaded, Modal, Notice, Page, Panel, Table, formStyle, inputStyle, useAction, useLoad } from "@/components/ui";
 import { Latest, formValues, money, quantity, type Product, type Warehouse } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
@@ -22,11 +23,19 @@ type Form =
   | { kind: "adjust"; product: Product }
   | { kind: "transfer"; product: Product };
 
-export default function InventoryPage() {
+function InventoryContent() {
   const { canPerform } = useAuth();
   const canEdit = canPerform(["owner", "admin", "manager"]);
-  const [search, setSearch] = useState("");
+  const searchParams = useSearchParams();
+  const linkedSearch = searchParams.get("search") || "";
+  const [search, setSearch] = useState(linkedSearch);
   const [page, setPage] = useState(1);
+  // A search opened from the command palette replaces the current one
+  useEffect(() => {
+    if (!linkedSearch) return;
+    setSearch(linkedSearch);
+    setPage(1);
+  }, [linkedSearch]);
   const productsUrl = `/api/v1/inventory/products?page=${page}&page_size=25${search.trim() ? `&search=${encodeURIComponent(search.trim())}` : ""}`;
   const products = useLoad<Product[]>(productsUrl);
   const warehouses = useLoad<Warehouse[]>("/api/v1/inventory/warehouses");
@@ -198,5 +207,13 @@ export default function InventoryPage() {
         </Modal>
       )}
     </Page>
+  );
+}
+
+export default function InventoryPage() {
+  return (
+    <Suspense fallback={null}>
+      <InventoryContent />
+    </Suspense>
   );
 }

@@ -191,88 +191,67 @@ export default function ApprovalsPage() {
 
   return (
     <main className="main">
-      <div className="topbar">
-        <div className="flex items-center gap-3">
-          <span className="breadcrumb">Approvals</span>
-          <RoleBadge />
-        </div>
-      </div>
+      <div className="content page-content">
+        <header className="page-head">
+          <div>
+            <div className="page-head-title">
+              <h1>Approvals</h1>
+              <RoleBadge />
+            </div>
+            <p className="page-head-sub">Review changes proposed by agents before anything is written to your books.</p>
+          </div>
+        </header>
 
-      <div className="content">
         {actionNotice && (
           <div
             role={actionNotice.ok ? "status" : "alert"}
-            style={{
-              marginBottom: "16px",
-              padding: "12px 14px",
-              borderRadius: "8px",
-              fontSize: "13px",
-              border: `1px solid ${actionNotice.ok ? "var(--verified)" : "var(--danger)"}`,
-              color: actionNotice.ok ? "var(--verified)" : "var(--danger)",
-              background: "var(--surface)",
-            }}
+            className={`auth-message ${actionNotice.ok ? "success" : "error"}`}
+            style={{ marginBottom: 0 }}
           >
             {actionNotice.text}
           </div>
         )}
         {/* KPI Metrics */}
-        <div className="kpi-grid" style={{ marginBottom: "24px" }}>
+        <div className="kpi-grid">
           <div className="kpi-card">
-            <div className="kpi-label">Pending Approval Queue</div>
-            <div className="kpi-val">{pendingCount} Items</div>
+            <div className="kpi-label">Waiting for review</div>
+            <div className="kpi-val">{pendingCount}</div>
             <div className={`kpi-delta ${pendingCount > 0 ? "down" : "up"}`}>
-              {pendingCount > 0 ? "Requires Action" : "Queue Clear"}
+              {pendingCount > 0 ? "Needs a decision" : "Queue clear"}
             </div>
           </div>
           <div className="kpi-card">
-            <div className="kpi-label">AI Safety Threshold</div>
-            <div className="kpi-val">$1,000.00</div>
-            <div className="kpi-delta up">Human-in-the-Loop Active</div>
+            <div className="kpi-label">Approved</div>
+            <div className="kpi-val">{approvedCount}</div>
+            <div className="kpi-delta">In the loaded history</div>
           </div>
           <div className="kpi-card">
-            <div className="kpi-label">Authorization Gate</div>
-            <div className="kpi-val">{canAuthorize ? "Authorized" : "Read-Only"}</div>
-            <div className="kpi-delta up">Multi-Tenant Isolation</div>
+            <div className="kpi-label">Rejected</div>
+            <div className="kpi-val">{rejectedCount}</div>
+            <div className="kpi-delta">{canAuthorize ? "You can approve or reject" : "Your role is read-only here"}</div>
           </div>
         </div>
 
-        {/* Tab Filters */}
-        <div
-          style={{
-            display: "flex",
-            gap: "8px",
-            marginBottom: "24px",
-            borderBottom: "1px solid var(--border-soft)",
-            paddingBottom: "12px",
-          }}
-        >
-          <button
-            className={`btn ${activeTab === "pending" ? "btn-primary" : "btn-secondary"}`}
-            onClick={() => {
-              setActiveTab("pending");
-              setPage(1);
-            }}
-          >
-            Pending ({pendingCount})
-          </button>
-          <button
-            className={`btn ${activeTab === "approved" ? "btn-primary" : "btn-secondary"}`}
-            onClick={() => {
-              setActiveTab("approved");
-              setPage(1);
-            }}
-          >
-            Approved ({approvedCount})
-          </button>
-          <button
-            className={`btn ${activeTab === "rejected" ? "btn-primary" : "btn-secondary"}`}
-            onClick={() => {
-              setActiveTab("rejected");
-              setPage(1);
-            }}
-          >
-            Rejected ({rejectedCount})
-          </button>
+        <div className="ds-tabs page-tabs" role="tablist" aria-label="Approval status">
+          {([
+            ["pending", "Pending", pendingCount],
+            ["approved", "Approved", approvedCount],
+            ["rejected", "Rejected", rejectedCount],
+          ] as const).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              className="ds-tab"
+              aria-selected={activeTab === key}
+              onClick={() => {
+                setActiveTab(key);
+                setPage(1);
+              }}
+            >
+              {label} <span className="tab-count">{count}</span>
+            </button>
+          ))}
         </div>
 
         {/* Loading State */}
@@ -297,10 +276,10 @@ export default function ApprovalsPage() {
           <>
             {filteredItems.length === 0 ? (
               <EmptyState
-                title={`No ${activeTab.toUpperCase()} approvals in queue`}
+                title={`No ${activeTab} approvals`}
                 description={
                   activeTab === "pending"
-                    ? "Your approval queue is clear. When an automated agent action exceeds the safety threshold ($1,000), it will appear here for authorization."
+                    ? "Your queue is clear. When an agent proposes a change that needs a human decision, it appears here."
                     : `No items are currently marked as ${activeTab}.`
                 }
                 actionLabel={activeTab !== "pending" ? "View Pending Queue" : undefined}

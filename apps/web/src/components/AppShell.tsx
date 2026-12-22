@@ -8,6 +8,7 @@ import { ConfirmProvider } from "./ds/ConfirmDialog";
 import Sidebar from "./Sidebar";
 import CommandPalette from "./CommandPalette";
 import ChatWidget from "./ChatWidget";
+import { Icon } from "./Icon";
 
 const STANDALONE_PATHS = new Set([
   "/login",
@@ -32,11 +33,9 @@ function TopBar({ onOpenMobile }: { onOpenMobile: () => void }) {
   const [theme, setTheme] = useState<"light" | "dark">("light");
 
   useEffect(() => {
-    const saved = typeof window !== "undefined" ? window.localStorage.getItem("erp-theme") : null;
-    if (saved === "dark" || saved === "light") {
-      setTheme(saved);
-      document.documentElement.setAttribute("data-theme", saved);
-    }
+    // The inline script in layout.tsx already applied the saved theme before paint.
+    const current = document.documentElement.getAttribute("data-theme");
+    if (current === "dark" || current === "light") setTheme(current);
   }, []);
 
   const toggleTheme = () => {
@@ -52,42 +51,47 @@ function TopBar({ onOpenMobile }: { onOpenMobile: () => void }) {
 
   return (
     <header className="shell-topbar">
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2" style={{ minWidth: 0 }}>
         <button
           type="button"
-          className="ds-btn ds-btn-ghost ds-btn-sm shell-mobile-btn"
+          className="ds-btn ds-btn-ghost ds-btn-icon shell-mobile-btn"
           aria-label="Open navigation menu"
           onClick={onOpenMobile}
         >
-          ☰
+          <Icon name="menu" />
         </button>
-        <nav aria-label="Breadcrumb" className="text-sm font-semibold" style={{ color: "var(--text)" }}>
-          <span className="text-faint" style={{ fontWeight: 400 }}>Agentic ERP / </span>
-          {routeBreadcrumb(pathname)}
+        <nav aria-label="Breadcrumb" className="crumbs">
+          <span className="crumbs-root">Workspace</span>
+          <span className="crumbs-sep" aria-hidden="true">/</span>
+          <span className="crumbs-current" aria-current="page">{routeBreadcrumb(pathname)}</span>
         </nav>
       </div>
 
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          className="ds-btn ds-btn-secondary ds-btn-sm"
-          onClick={() => window.dispatchEvent(new Event("open-command-palette"))}
-          aria-label="Open command search (Ctrl+K)"
-        >
-          <span>Search</span>
-          <span className="mono text-xs text-faint">Ctrl+K</span>
-        </button>
+      <div className="flex items-center gap-1">
         <button
           type="button"
           className="ds-btn ds-btn-ghost ds-btn-sm"
+          onClick={() => window.dispatchEvent(new Event("open-command-palette"))}
+          aria-label="Open command search (Ctrl+K)"
+        >
+          <Icon name="search" size={15} />
+          <span className="topbar-search-label kbd">Ctrl K</span>
+        </button>
+        <button
+          type="button"
+          className="ds-btn ds-btn-ghost ds-btn-icon"
           onClick={toggleTheme}
           aria-label={`Switch to ${theme === "light" ? "dark" : "light"} theme`}
+          title={`Switch to ${theme === "light" ? "dark" : "light"} theme`}
         >
-          {theme === "light" ? "Dark" : "Light"}
+          <Icon name={theme === "light" ? "moon" : "sun"} />
         </button>
         {user && (
-          <Link href="/settings" className="ds-btn ds-btn-ghost ds-btn-sm" title={user.email}>
-            <span className="text-xs">{user.role ? user.role.charAt(0).toUpperCase() + user.role.slice(1) : "Account"}</span>
+          <Link href="/settings" className="ds-btn ds-btn-ghost ds-btn-sm" title={user.email} style={{ paddingLeft: 4 }}>
+            <span className="avatar" style={{ width: 24, height: 24, fontSize: 10 }} aria-hidden="true">
+              {user.email ? user.email.slice(0, 2).toUpperCase() : "US"}
+            </span>
+            <span className="text-xs topbar-search-label">{user.role ? user.role.charAt(0).toUpperCase() + user.role.slice(1) : "Account"}</span>
           </Link>
         )}
       </div>

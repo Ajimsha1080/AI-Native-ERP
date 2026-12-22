@@ -46,3 +46,23 @@ def test_database_url_missing_in_test_environment_allowed():
     with patch.dict(os.environ, {"ENVIRONMENT": "testing", "DATABASE_URL": test_db_url}):
         import packages.database.core
         importlib.reload(packages.database.core)
+
+
+@pytest.mark.parametrize(
+    "weak",
+    [
+        {"encryption_key": ""},
+        {"encryption_key": "s" * 40},  # the same as the secret key
+        {"database_url": "postgresql+asyncpg://app_user:app_pass@db/erp"},
+    ],
+)
+def test_production_refuses_missing_or_default_secrets(weak):
+    from packages.config.settings import Settings
+
+    strong = {
+        "environment": "production", "secret_key": "s" * 40, "encryption_key": "e" * 40, "show_errors_in_browser": False,
+        "frontend_url": "https://erp.test", "database_url": "postgresql+asyncpg://app_user:strong@db/erp",
+    }
+    assert Settings(_env_file=None, **strong).is_production
+    with pytest.raises(ValueError, match="FATAL SECURITY"):
+        Settings(_env_file=None, **{**strong, **weak})

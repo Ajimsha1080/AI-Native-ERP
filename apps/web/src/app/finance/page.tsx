@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Button, Labeled, Loaded, Modal, Notice, Page, Panel, Status, Table, formStyle, formatDate, inputStyle, useAction, useLoad } from "@/components/ui";
+import { Button, Labeled, TabBar, Loaded, Modal, Notice, Page, Panel, Status, Table, formStyle, formatDate, inputStyle, useAction, useLoad } from "@/components/ui";
 import { Latest, formValues, money, today } from "@/components/erp";
 import { apiClient } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
@@ -60,9 +60,7 @@ export default function FinancePage() {
   const [tab, setTab] = useState<Tab>("invoices");
   return (
     <Page title="Finance" subtitle="Invoices, ledger and statements">
-      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-        {(Object.keys(TABS) as Tab[]).map((key) => <Button key={key} primary={tab === key} onClick={() => setTab(key)}>{TABS[key]}</Button>)}
-      </div>
+      <TabBar tabs={TABS} active={tab} onChange={setTab} label="Finance sections" />
       {tab === "invoices" && <Invoices />}
       {tab === "reports" && <Reports />}
       {tab === "ledger" && <Ledger />}

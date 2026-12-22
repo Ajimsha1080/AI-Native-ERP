@@ -10,7 +10,7 @@ Builds the StateGraph with:
 
 import time
 from uuid import UUID
-from typing import Any, Collection, Dict, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import HumanMessage
@@ -99,14 +99,19 @@ async def _run_with_model(
     organization_id: UUID, user_id: UUID, user_role: str, prompt: str, session_id: Optional[str],
     readable_departments: Optional[Collection[str]], agent: Optional[Any], start_time: float,
     reservation_id: UUID,
+    history: Optional[List[Dict[str, str]]] = None,
+    focus: Optional[str] = None,
 ) -> Dict[str, Any]:
     name = agent.name if agent else "ERP Assistant"
+    # The focus area steers the model; the stored prompt stays what the person typed.
+    task = f"(Focus area: {focus}. Prefer {focus.lower()} data and tools where relevant.)\n\n{prompt}" if focus else prompt
     output: Optional[str] = None
     run_status = "failed"
     with track_llm_usage() as usage:
         try:
             result = await run_assistant(
-                prompt, organization_id, user_id, user_role, readable_departments=readable_departments, agent=agent
+                task, organization_id, user_id, user_role, history=history,
+                readable_departments=readable_departments, agent=agent,
             )
             output = result["output"]
             run_status = "completed"
@@ -135,12 +140,15 @@ async def run_erp_agent(
     readable_departments: Optional[Collection[str]] = None,
     agent: Optional[Any] = None,
     reservation_id: Optional[UUID] = None,
+    history: Optional[List[Dict[str, str]]] = None,
+    focus: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Answer a request with a model that uses the ERP tools, within the token budget.
 
     `agent` is the configured Agent to run; without it the general assistant answers. On a
     server without a model key the keyword graph below gives fixed replies.
+    `history` holds earlier turns of the same conversation; `focus` names a business area to prefer.
     """
     if reservation_id is None:
         reservation_id = await reserve_token_budget(
@@ -150,7 +158,7 @@ async def run_erp_agent(
     if llm_configured():
         return await _run_with_model(
             organization_id, user_id, user_role, prompt, session_id, readable_departments, agent, start_time,
-            reservation_id=reservation_id,
+            reservation_id=reservation_id, history=history, focus=focus,
         )
 
     initial_state: ERPAgentState = {

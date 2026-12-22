@@ -332,6 +332,44 @@ async def test_command_center_reports_what_was_really_done(client):
     assert (result["summary"], result["sources"]) == ("No vendors yet.", ["ERP: list vendors"])
 
 
+async def test_command_center_remembers_its_conversation(client):
+    org_id = uuid4()
+    _, headers = await member(org_id, "viewer")
+    _, colleague = await member(org_id, "viewer")
+    seen = []
+    replies = iter([reply("Revenue was 10."), reply("Two renewals came in.")])
+
+    async def completion(**arguments):
+        seen.append(arguments)
+        return next(replies)
+
+    async def ask(text, **extra):
+        body = {"query": text, "session_id": "conv-1", **extra}
+        return (await client.post(f"{API}/dashboard/command", headers=headers, json=body)).json()
+
+    with patch.object(settings, "openai_api_key", "sk-test"), patch("litellm.acompletion", side_effect=completion):
+        first = await ask("What was revenue?")
+        second = await ask("Why did it rise?", focus="Finance")
+    assert (first["summary"], second["summary"]) == ("Revenue was 10.", "Two renewals came in.")
+
+    # The follow-up carries the earlier turn and the focus area to the model
+    contents = [str(m.get("content")) for m in seen[1]["messages"] if isinstance(m, dict)]
+    assert "What was revenue?" in contents and "Revenue was 10." in contents
+    assert any("Focus area: Finance" in c and "Why did it rise?" in c for c in contents)
+
+    listing = (await client.get(f"{API}/dashboard/conversations", headers=headers)).json()["conversations"]
+    assert [(c["session_id"], c["title"], c["turns"]) for c in listing] == [("conv-1", "What was revenue?", 2)]
+    opened = (await client.get(f"{API}/dashboard/conversations/conv-1", headers=headers)).json()["messages"]
+    # The stored prompt is what the person typed, without the focus note
+    assert [m["content"] for m in opened] == ["What was revenue?", "Revenue was 10.", "Why did it rise?", "Two renewals came in."]
+
+    # A colleague can neither list nor open it
+    assert (await client.get(f"{API}/dashboard/conversations", headers=colleague)).json()["conversations"] == []
+    assert (await client.get(f"{API}/dashboard/conversations/conv-1", headers=colleague)).status_code == 404
+    bad = await client.post(f"{API}/dashboard/command", headers=headers, json={"query": "Hi", "session_id": "bad id!"})
+    assert bad.status_code == 422
+
+
 # ── Guardrails and files ─────────────────────────────────────
 
 @pytest.mark.parametrize(

@@ -37,9 +37,8 @@ export default function AnalyticsPage() {
 
   return (
     <main className="main">
-      <div className="content">
+      <div className="content page-content">
         <PageHeader
-          breadcrumbs={["Workspace", "Analytics"]}
           title="Analytics"
           subtitle="Live operational counts from your workspace."
           actions={

@@ -109,54 +109,50 @@ export default function AuditPage() {
 
   return (
     <main className="main">
-      <div className="topbar">
-        <div className="flex items-center gap-3">
-          <div className="breadcrumb">Audit Logs</div>
-          <RoleBadge />
-        </div>
-        <div className="search-bar">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <div className="content page-content">
+        <header className="page-head">
+          <div>
+            <div className="page-head-title">
+              <h1>Audit logs</h1>
+              <RoleBadge />
+            </div>
+            <p className="page-head-sub">Every human and AI action across your workspace, in order.</p>
+          </div>
+          {canExportLogs && (
+            <div className="page-head-actions">
+              <button type="button" className="ds-btn ds-btn-secondary ds-btn-md" onClick={handleExportCSV}>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                Export CSV
+              </button>
+            </div>
+          )}
+        </header>
+        <div className="search-field" style={{ width: "100%", maxWidth: 420 }}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
             <path d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
           </svg>
           <input
             type="text"
-            placeholder="Search events, Trace IDs..."
+            className="ds-input"
+            aria-label="Search audit events"
+            placeholder="Search events or trace IDs…"
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
               setPage(1);
             }}
           />
-                  </div>
-      </div>
+        </div>
 
-      <div className="content">
         {exportNotice && (
           <div role="status" className="ds-toast ds-toast-warning" style={{ marginBottom: "16px" }}>
             <span>{exportNotice}</span>
           </div>
         )}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-          <div>
-            <h1 className="display" style={{ fontSize: "24px" }}>System Audit Trail</h1>
-            <p className="text-dim text-sm" style={{ marginTop: "4px" }}>
-              Immutable ledger of all human and AI actions across connected systems.
-            </p>
-          </div>
-          {canExportLogs && (
-            <button
-              className="btn btn-secondary"
-              onClick={handleExportCSV}
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="7 10 12 15 17 10" />
-                <line x1="12" y1="15" x2="12" y2="3" />
-              </svg>
-              Export Logs (CSV)
-            </button>
-          )}
-        </div>
 
         {/* Loading State */}
         {isLoading && (
@@ -180,26 +176,18 @@ export default function AuditPage() {
           <>
             {/* Filter Toolbar */}
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
-              <div style={{ display: "flex", gap: "8px" }}>
+              <div className="segmented" role="group" aria-label="Risk level">
                 {["all", "High", "Medium", "Low"].map((rf) => (
                   <button
                     key={rf}
+                    type="button"
+                    aria-pressed={riskFilter === rf}
                     onClick={() => {
                       setRiskFilter(rf);
                       setPage(1);
                     }}
-                    style={{
-                      padding: "6px 12px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      fontWeight: 500,
-                      border: "1px solid " + (riskFilter === rf ? "var(--accent)" : "var(--border)"),
-                      background: riskFilter === rf ? "var(--accent)" : "var(--surface)",
-                      color: riskFilter === rf ? "#ffffff" : "var(--text)",
-                      cursor: "pointer",
-                    }}
                   >
-                    {rf === "all" ? "All Risk Levels" : `${rf} Risk`}
+                    {rf === "all" ? "All" : rf}
                   </button>
                 ))}
               </div>

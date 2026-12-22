@@ -64,9 +64,14 @@ aws secretsmanager put-secret-value \
     "STRIPE_WEBHOOK_SECRET": "<STRIPE_WEBHOOK_SECRET>",
     "STRIPE_PRICE_ID_PRO": "<PRICE_ID_PRO>",
     "STRIPE_PRICE_ID_ENTERPRISE": "<PRICE_ID_ENTERPRISE>",
-    "OPENAI_API_KEY": "<OPENAI_API_KEY>"
+    "OPENAI_API_KEY": "<OPENAI_API_KEY>",
+    "ANTHROPIC_API_KEY": "",
+    "GOOGLE_API_KEY": "",
+    "METRICS_TOKEN": "<RANDOM_TOKEN>"
   }'
 ```
+
+Every key listed in `backend_secrets` (`infra/terraform/ecs.tf`) must exist, or the tasks do not start. Leave unused ones as an empty string.
 
 ---
 

@@ -11,7 +11,8 @@ from apps.api.main import app, lifespan
 def test_worker_and_migration_settings_load_in_production_without_stripe_key():
     """Only the API does billing, and it checks the key when it starts (see below)."""
     loaded = Settings(
-        environment="production", secret_key="a" * 32, stripe_secret_key="", show_errors_in_browser=False
+        environment="production", secret_key="a" * 32, stripe_secret_key="", show_errors_in_browser=False,
+        encryption_key="b" * 32, database_url="postgresql+asyncpg://app_user:not-the-default@localhost/erp",
     )
     assert loaded.is_production
 

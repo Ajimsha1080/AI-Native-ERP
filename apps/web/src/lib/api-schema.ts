@@ -77,6 +77,8 @@ export const API_PATHS = [
   "/api/v1/dashboard/audit",
   "/api/v1/dashboard/command",
   "/api/v1/dashboard/command/stream",
+  "/api/v1/dashboard/conversations",
+  "/api/v1/dashboard/conversations/{session_id}",
   "/api/v1/dashboard/finance",
   "/api/v1/dashboard/home",
   "/api/v1/dashboard/inventory",

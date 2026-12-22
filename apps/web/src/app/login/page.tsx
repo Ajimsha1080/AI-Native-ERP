@@ -4,6 +4,7 @@ import { useState, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useAuth } from "../../lib/auth-context";
+import { AuthCard, AuthField, AuthMessage, authButton, authForm, authLink } from "@/components/AuthCard";
 
 function LoginForm() {
   const [email, setEmail] = useState("");
@@ -43,109 +44,67 @@ function LoginForm() {
   };
 
   return (
-    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--bg)", padding: "24px" }}>
-      <div className="panel" style={{ width: "100%", maxWidth: "440px", padding: "36px", borderRadius: "16px", boxShadow: "0 20px 40px rgba(0,0,0,0.15)" }}>
-        <div style={{ textAlign: "center", marginBottom: "28px" }}>
-          <div style={{ width: "52px", height: "52px", borderRadius: "14px", background: "var(--ai-core)", margin: "0 auto 14px auto", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontWeight: 700, fontSize: "22px", boxShadow: "0 8px 24px rgba(99,102,241,0.3)" }}>
-            ⚡
+    <AuthCard
+      title="Welcome back"
+      subtitle="Sign in to your Agentic ERP workspace."
+      footer={
+        <>
+          Don&apos;t have a workspace?{" "}
+          <Link href="/signup" style={authLink}>Create one</Link>
+        </>
+      }
+    >
+      {error && <AuthMessage kind="error">{error}</AuthMessage>}
+      {searchParams.get("registered") && !error && (
+        <AuthMessage kind="success">
+          Your workspace is ready. Open the link in the email we sent you, then sign in.
+        </AuthMessage>
+      )}
+
+      <form onSubmit={handleSubmit} style={authForm}>
+        <AuthField id="email" label="Work email" type="email" placeholder="name@company.com" autoComplete="email" value={email} onChange={setEmail} />
+
+        <div className="ds-field">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+            <label htmlFor="password" className="auth-label">Password</label>
+            <Link href="/forgot-password" style={{ ...authLink, fontSize: 12 }}>Forgot password?</Link>
           </div>
-          <h1 style={{ fontSize: "22px", fontWeight: 700, margin: "0 0 6px 0" }}>Sign In to Agentic ERP</h1>
-          <p style={{ fontSize: "13px", color: "var(--text-dim)", margin: 0 }}>Autonomous Multi-Agent Enterprise Platform</p>
+          <input
+            id="password"
+            type="password"
+            required
+            autoComplete="current-password"
+            className="ds-input auth-input"
+            placeholder="••••••••••••"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
         </div>
 
-        {error && (
-          <div style={{ background: "rgba(240, 85, 91, 0.1)", border: "1px solid var(--danger)", color: "var(--danger)", padding: "12px 14px", borderRadius: "8px", fontSize: "13px", marginBottom: "20px" }}>
-            {error}
-          </div>
+        {needsCode && (
+          <AuthField
+            id="otp"
+            label="Authenticator or recovery code"
+            type="text"
+            inputMode="numeric"
+            autoFocus
+            autoComplete="one-time-code"
+            value={otp}
+            onChange={setOtp}
+          />
         )}
 
-        
-
-        <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-          <div>
-            <label style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--text-faint)", textTransform: "uppercase", marginBottom: "6px" }}>
-              Work Email
-            </label>
-            <input
-              type="email"
-              required
-              className="ai-cmd-input"
-              style={{ width: "100%", padding: "12px 14px", fontSize: "14px", borderRadius: "8px" }}
-              placeholder="name@company.com"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
-          </div>
-
-          <div>
-            <label style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--text-faint)", textTransform: "uppercase", marginBottom: "6px" }}>
-              Password
-            </label>
-            <input
-              type="password"
-              required
-              className="ai-cmd-input"
-              style={{ width: "100%", padding: "12px 14px", fontSize: "14px", borderRadius: "8px" }}
-              placeholder="••••••••••••"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </div>
-
-          {needsCode && (
-            <div>
-              <label htmlFor="otp" style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--text-faint)", textTransform: "uppercase", marginBottom: "6px" }}>
-                Authenticator or recovery code
-              </label>
-              <input
-                id="otp"
-                required
-                autoFocus
-                autoComplete="one-time-code"
-                className="ai-cmd-input"
-                style={{ width: "100%", padding: "12px 14px", fontSize: "14px", borderRadius: "8px" }}
-                value={otp}
-                onChange={(e) => setOtp(e.target.value)}
-              />
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={loading}
-            className="btn btn-primary"
-            style={{ width: "100%", padding: "12px", fontSize: "14px", fontWeight: 600, marginTop: "8px", background: "var(--ai-core)" }}
-          >
-            {loading ? "Signing in..." : "Sign In →"}
-          </button>
-        </form>
-
-        {searchParams.get("registered") && !error && (
-          <p role="status" style={{ marginTop: "20px", fontSize: "13px", color: "var(--verified)" }}>
-            Your workspace is ready. Please open the link in the email we sent you, then sign in.
-          </p>
-        )}
-
-        <div style={{ marginTop: "20px", textAlign: "center", fontSize: "13px" }}>
-          <Link href="/forgot-password" style={{ color: "var(--ai-core)", fontWeight: 600, textDecoration: "none" }}>
-            Forgot your password?
-          </Link>
-        </div>
-
-        <div style={{ marginTop: "12px", textAlign: "center", fontSize: "13px", color: "var(--text-dim)" }}>
-          Don&apos;t have an enterprise workspace?{" "}
-          <Link href="/signup" style={{ color: "var(--ai-core)", fontWeight: 600, textDecoration: "none" }}>
-            Create one
-          </Link>
-        </div>
-      </div>
-    </div>
+        <button type="submit" disabled={loading} className="ds-btn ds-btn-primary" style={authButton}>
+          {loading ? "Signing in…" : "Sign in"}
+        </button>
+      </form>
+    </AuthCard>
   );
 }
 
 export default function LoginPage() {
   return (
-    <Suspense fallback={<div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center" }}>Loading...</div>}>
+    <Suspense fallback={<div className="auth-shell" />}>
       <LoginForm />
     </Suspense>
   );

@@ -76,7 +76,7 @@ export default function ConnectorsPage() {
   };
 
   return (
-    <Page title="Connectors" subtitle="Other systems">
+    <Page title="Connectors" subtitle="Sync customers, products and orders from the other systems you use">
       <Notice notice={notice} />
       <Panel title="Connected">
         <Loaded state={connectors}>

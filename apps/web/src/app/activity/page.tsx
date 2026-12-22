@@ -82,34 +82,35 @@ export default function ActivityPage() {
 
   return (
     <main className="main">
-      <div className="topbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span className="crumb">Agent Activity</span>
-          <span style={{ color: 'var(--text-faint)' }}>/</span>
-          <span className="crumb-sub">Real-Time Autonomous Action Stream</span>
-          <RoleBadge role={user?.role} />
-        </div>
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: '8px' }}>
-          <button onClick={loadActivityData} className="btn btn-secondary text-xs">
-            ↻ Refresh Activity
-          </button>
-        </div>
-      </div>
+      <div className="content page-content">
+        <header className="page-head">
+          <div>
+            <div className="page-head-title">
+              <h1>Agent activity</h1>
+              <RoleBadge role={user?.role} />
+            </div>
+            <p className="page-head-sub">Everything your agents looked up, proposed and changed.</p>
+          </div>
+          <div className="page-head-actions">
+            <button type="button" onClick={loadActivityData} className="ds-btn ds-btn-secondary ds-btn-md">
+              Refresh
+            </button>
+          </div>
+        </header>
 
-      <div className="content" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
         
         {error && <ErrorState message={error} onRetry={loadActivityData} />}
 
         {/* Toolbar */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-soft)', paddingBottom: '12px', gap: '16px' }}>
+        <div className="toolbar">
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <label htmlFor="activity-agent-filter" className="text-xs text-dim font-semibold uppercase">Filter Agent:</label>
+            <label htmlFor="activity-agent-filter" className="sr-only">Filter by agent</label>
             <select
               id="activity-agent-filter"
               value={agentFilter}
               onChange={(e) => { setAgentFilter(e.target.value); setCurrentPage(1); }}
-              className="ai-cmd-input"
-              style={{ padding: '6px 12px', fontSize: '13px', borderRadius: '6px', background: 'var(--surface-2)', border: '1px solid var(--border)', color: 'var(--text)' }}
+              className="ds-input"
+              style={{ height: 34, width: 'auto', minWidth: 200 }}
             >
               <option value="all">All Agents ({activities.length})</option>
               <option value="Finance Agent">Finance Agent</option>
@@ -121,12 +122,12 @@ export default function ActivityPage() {
             </select>
           </div>
 
-          <div style={{ position: 'relative', width: '280px' }}>
+          <div className="search-field">
             <input 
               type="text"
-              className="ai-cmd-input"
-              style={{ width: '100%', padding: '8px 12px 8px 32px', fontSize: '13px', borderRadius: '8px' }}
-              placeholder="Search agent activity logs..."
+              className="ds-input"
+              aria-label="Search activity"
+              placeholder="Search activity…"
               value={searchQuery}
               onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
             />
